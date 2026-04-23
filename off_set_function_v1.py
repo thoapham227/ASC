@@ -1,5 +1,5 @@
 # depth_offset_aggregator.py
-
+#daniel test @4-23-26
 import os
 import glob
 from dataclasses import dataclass
@@ -27,7 +27,7 @@ class Config:
     output_dir: Optional[str] = None  # default: same as input_dir
 
     # Center selection
-    center_search_radius: int = 10
+    center_search_radius: int = 50
 
     # ROI mode: "percentage_from_center" or "absolute_pixel"
     roi_mode: str = "percentage_from_center"
