@@ -8,11 +8,73 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from PIL import Image
+import os
+
+# Try to load .env (use python-dotenv if available, otherwise simple fallback)
+def _try_load_dotenv():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        p = os.path.join(os.getcwd(), ".env")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        v = v.strip().strip('"').strip("'")
+                        os.environ.setdefault(k.strip(), v)
+
+    # Ensure these two common defaults exist (won't override .env or real env vars)
+    os.environ.setdefault("DISPLAY_INPUT_DIR", r"C:\\temporary_things\\offset_ASC\\Python test\\display_input")
+    os.environ.setdefault("OFFSET_CSV", r"C:\\temporary_things\\offset_ASC\\Python test\\csv_output\\20260423_16_07_df_off_set_usable.csv")
+_try_load_dotenv()
 
 from typing import Tuple
+def find_center_value(arr: np.ndarray, radius: int) -> Tuple[float,int,int]:
+    h, w = arr.shape
+    cr, cc = h // 2, w // 2
+    center_val = float(arr[cr, cc])
+
+    r0 = max(0, cr - radius)
+    r1 = min(h - 1, cr + radius)
+    c0 = max(0, cc - radius)
+    c1 = min(w - 1, cc + radius)
+
+    # collect valid pixels: (r, c, val, dist2)
+    vals = []
+    for r in range(r0, r1 + 1):
+        dr = r - cr
+        for c in range(c0, c1 + 1):
+            val = float(arr[r, c])
+            if val <= 1 or val > 2.5:
+                continue
+            dc = c - cc
+            dist2 = dr * dr + dc * dc
+            vals.append((r, c, val, dist2))
+
+    if not vals:
+        return 0.0, 0, 0
+
+    # average of valid values
+    avg = float(sum(v[2] for v in vals) / len(vals))
+
+    # choose pixel with minimal absolute difference to avg; tie-breaker: minimal dist2
+    best = None  # (abs_diff, dist2, r, c, val)
+    for r, c, val, dist2 in vals:
+        abs_diff = abs(val - avg)
+        key = (abs_diff, dist2)
+        if best is None or key < (best[0], best[1]):
+            best = (abs_diff, dist2, r, c, val)
+
+    _, _, br, bc, bval = best
+    return float(bval), int(bc), int(br)
 
 
-def find_center_value(arr: np.ndarray, radius: int) -> Tuple[float, int, int]:
+def find_center_value_old(arr: np.ndarray, radius: int) -> Tuple[float, int, int]:
     """
     Center pixel is (rows//2, cols//2).
     If zero, search within +/- radius and choose closest (Euclidean) pixel with value > 0.
@@ -526,8 +588,9 @@ def run_all(
 
 
 if __name__ == "__main__":
-    FOLDER = r"C:\temporary_things\offset_ASC\Python test\display_input"
-    OFFSET_CSV = r"C:\temporary_things\offset_ASC\Python test\csv_output\20260423_16_07_df_off_set_usable.csv"
+    # Use environment overrides if present
+    FOLDER = os.getenv("DISPLAY_INPUT_DIR", r"C:\\temporary_things\\offset_ASC\\Python test\\display_input")
+    OFFSET_CSV = os.getenv("OFFSET_CSV", r"C:\\temporary_things\\offset_ASC\\Python test\\csv_output\\20260423_16_07_df_off_set_usable.csv")
 
     run_all(
         folder=FOLDER,

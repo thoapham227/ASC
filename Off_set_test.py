@@ -1,31 +1,32 @@
 from off_set_function_v1 import Config, aggregate_depth_offsets
-# roi = region of interest # use to remove outlier or points we consider not on pallet anymore.
-#roi_mode can be "roi_percentage_from_center" # or  "roi_absolute_pixel"
-# roi_left_frac: float = 0.20
-# roi_right_frac: float = 0.20
-# roi_up_frac: float = 0.20
-# roi_down_frac: float = 0.20
-#
-# # ROI absolute pixel indices (end-exclusive, Python slicing)
-# roi_mode= "roi_absolute_pixel",
-#     roi_x1= 0,
-#     roi_x2 = 0,
-#     roi_y1 = 0,
-#     roi_y2= 0,
-# import pandas as pd
-# path = r"C:\Users\sesa655336\Downloads\offset_asc_picture\20260406_16_11_df_usable.csv"
-#
-# path = r"C:\Users\sesa655336\Downloads\offset_asc_picture\img_245_0_1774990876_depth.csv"
-# df = pd.read_csv(path)
-# print(df.shape)
-# (719, 1280)
-#
+import os
+
+# Try to load .env (use python-dotenv if available, otherwise simple fallback)
+def _try_load_dotenv():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        p = os.path.join(os.getcwd(), ".env")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        v = v.strip().strip('"').strip("'")
+                        os.environ.setdefault(k.strip(), v)
+
+_try_load_dotenv()
+
 cfg = Config(
-    input_dir=r"C:\temporary_things\offset_ASC\Python test\csv_input",
-    output_dir=r"C:\temporary_things\offset_ASC\Python test\csv_output",
+    input_dir=os.getenv("INPUT_DIR", r"C:\\temporary_things\\offset_ASC\\Python test\\csv_input"),
+    output_dir=os.getenv("OUTPUT_DIR", r"C:\\temporary_things\\offset_ASC\\Python test\\csv_output"),
 
     # optional:
-    # output_dir=r"C:\Users\sesa655336\Downloads\offset_asc_picture\out",
+    # output_dir=r"C:\\Users\\sesa655336\\Downloads\\offset_asc_picture\\out",
 
     roi_mode="percentage_from_center",
     roi_left_frac=0.15,
@@ -97,7 +98,8 @@ plt.tight_layout()
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-output_dir = r"C:\temporary_things\offset_ASC\Python test"
+# Use env var for plot output dir as well
+output_dir = os.getenv("PLOT_OUTPUT_DIR", r"C:\\temporary_things\\offset_ASC\\Python test")
 
 timestamp = datetime.now(ZoneInfo("America/Chicago")).strftime("%Y%m%d_%H_%M")
 # ✅ SAVE FIGURE (Central Time)

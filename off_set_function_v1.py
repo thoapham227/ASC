@@ -11,6 +11,26 @@ import pandas as pd
 
 from datetime import datetime
 
+# Try to load .env (use python-dotenv if available, otherwise simple fallback)
+def _try_load_dotenv():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        p = os.path.join(os.getcwd(), ".env")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        v = v.strip().strip('"').strip("'")
+                        os.environ.setdefault(k.strip(), v)
+
+_try_load_dotenv()
+
 try:
     # Python 3.9+
     from zoneinfo import ZoneInfo
@@ -117,8 +137,46 @@ def validate_shapes(dfs: Dict[str, pd.DataFrame]) -> Tuple[int, int]:
     (h, w) = next(iter(unique_shapes))
     return h, w
 
-
+# New function find the point closest to avg of the searching area.
 def find_center_value(arr: np.ndarray, radius: int) -> Tuple[float,int,int]:
+    h, w = arr.shape
+    cr, cc = h // 2, w // 2
+    center_val = float(arr[cr, cc])
+
+    r0 = max(0, cr - radius)
+    r1 = min(h - 1, cr + radius)
+    c0 = max(0, cc - radius)
+    c1 = min(w - 1, cc + radius)
+
+    # collect valid pixels: (r, c, val, dist2)
+    vals = []
+    for r in range(r0, r1 + 1):
+        dr = r - cr
+        for c in range(c0, c1 + 1):
+            val = float(arr[r, c])
+            if val <= 1 or val > 2.5:
+                continue
+            dc = c - cc
+            dist2 = dr * dr + dc * dc
+            vals.append((r, c, val, dist2))
+
+    if not vals:
+        return 0.0, 0, 0
+
+    # average of valid values
+    avg = float(sum(v[2] for v in vals) / len(vals))
+
+    # choose pixel with minimal absolute difference to avg; tie-breaker: minimal dist2
+    best = None  # (abs_diff, dist2, r, c, val)
+    for r, c, val, dist2 in vals:
+        abs_diff = abs(val - avg)
+        key = (abs_diff, dist2)
+        if best is None or key < (best[0], best[1]):
+            best = (abs_diff, dist2, r, c, val)
+
+    _, _, br, bc, bval = best
+    return float(bval), int(bc), int(br)
+def find_center_value_old(arr: np.ndarray, radius: int) -> Tuple[float,int,int]:
     """
     Center pixel is (rows//2, cols//2).
     If zero, search within +/- radius and choose closest (Euclidean) pixel with value > 0.
