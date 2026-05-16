@@ -707,8 +707,81 @@ class Params:
     middle_front_w_ratio: float = 1.10
     middle_front_h_ratio: float = 1.05
 
-# python
-def build_matrix_from_columns(df: pd.DataFrame, k: int = 3, n_init: int = 12) -> Tuple[Optional[List[List[int]]], Optional[List[List[str]]]]:
+def build_matrix_from_columns(df: pd.DataFrame, k: int = 3, n_init: int = 12) -> Tuple[Optional[List[List[int]]], Optional[List[List[str]]], Dict[str, Any]]:
+    """
+    Build matrix_ids and matrix_types by columns (left->right) and stacking bottom->top.
+    Returns (matrix_ids, matrix_types, debug). `debug` always present and includes a 'reason'
+    when built==False.
+    """
+    dbg: Dict[str, Any] = {"requested_k": int(k)}
+    cx = df["cx"].to_numpy(dtype=float)
+    n_pts = cx.size
+    dbg["n_points"] = int(n_pts)
+    dbg["cx_summary"] = {
+        "min": float(np.min(cx)) if n_pts else None,
+        "max": float(np.max(cx)) if n_pts else None,
+        "unique_approx": int(len(np.unique(np.round(cx, 6)))) if n_pts else 0,
+    }
+
+    km = kmeans_1d_k(cx, k=k, n_init=n_init)
+    if km is None:
+        dbg.update({"built": False, "reason": "kmeans_failed_or_too_few_points"})
+        return None, None, dbg
+
+    centers = np.array(km["centers"], dtype=float)
+    labels_raw = np.asarray(km["labels"], dtype=int)
+
+    dbg["kmeans"] = {
+        "centers": centers.tolist(),
+        "sse": float(km.get("sse", np.nan)),
+        "counts": {int(i): int(np.sum(labels_raw == i)) for i in np.unique(labels_raw)},
+    }
+
+    # remap labels so columns are 0..k-1 left->right by center x
+    order = np.argsort(centers)
+    remap = np.empty_like(order)
+    remap[order] = np.arange(len(order))
+    labels = remap[labels_raw]
+
+    # build stacks per column: sort by cy descending => bottom first
+    stacks_ids: List[List[int]] = []
+    stacks_types: List[List[str]] = []
+    empty_columns: List[int] = []
+    for col in range(k):
+        idx = np.where(labels == col)[0]
+        if idx.size == 0:
+            stacks_ids.append([])
+            stacks_types.append([])
+            empty_columns.append(int(col))
+            continue
+        sub = df.iloc[idx].sort_values("cy", ascending=False)  # largest cy = bottom
+        # use original df id/index mapping - ensure ints/strings
+        stacks_ids.append(sub["id"].astype(int).tolist())
+        stacks_types.append(sub["type_label"].astype(str).tolist())
+
+    dbg["empty_columns"] = empty_columns
+    dbg["stacks_sizes"] = [int(len(s)) for s in stacks_ids]
+
+    # compute max height and compose rows bottom->top
+    H = max((len(s) for s in stacks_ids), default=0)
+    matrix_ids: List[List[Optional[int]]] = []
+    matrix_types: List[List[str]] = []
+    for h in range(H):
+        row_ids: List[Optional[int]] = []
+        row_types: List[str] = []
+        for col in range(k):
+            if h < len(stacks_ids[col]):
+                row_ids.append(int(stacks_ids[col][h]))
+                row_types.append(str(stacks_types[col][h]))
+            else:
+                row_ids.append(None)
+                row_types.append("")
+        matrix_ids.append(row_ids)
+        matrix_types.append(row_types)
+
+    dbg.update({"built": True, "rows": int(H)})
+    return matrix_ids, matrix_types, dbg
+def build_matrix_from_columns_old(df: pd.DataFrame, k: int = 3, n_init: int = 12) -> Tuple[Optional[List[List[int]]], Optional[List[List[str]]]]:
     """
     Build matrix_ids and matrix_types by columns (left->right) and stacking bottom->top.
     Returns (matrix_ids, matrix_types) or (None, None) on failure to compute kmeans.
@@ -885,38 +958,59 @@ def analyze_pallet(detections_path: str, image_path: Optional[str] = None, param
     matrix_ids = []
     matrix_types = []
     # If middle-front detected, prefer column-based build (left->right, bottom->top)
-    if bool(middle_front):
-        col_ids, col_types = build_matrix_from_columns(df, k=3, n_init=12)
-        if col_ids is not None:
-            matrix_ids = col_ids
-            matrix_types = col_types
-            # annotate method used so debug preserves original info plus this path
-            # best['tag'] remains, but we append a small suffix to indicate the column build
-            # (this doesn't change other return keys)
-            layer_method_used = f"{best['tag']}::middle_front_columns"
-        else:
+    # if bool(middle_front):
+    #     col_ids, col_types = build_matrix_from_columns(df, k=3, n_init=12)
+    #     if col_ids is not None:
+    #         matrix_ids = col_ids
+    #         matrix_types = col_types
+    #         # annotate method used so debug preserves original info plus this path
+    #         # best['tag'] remains, but we append a small suffix to indicate the column build
+    #         # (this doesn't change other return keys)
+    #         layer_method_used = f"{best['tag']}::middle_front_columns"
+    #     else:
             # fallback to original layer-based construction if kmeans fails
-            for idx in chosen_layers:
-                sub = df.iloc[idx].sort_values("cx")
-                matrix_ids.append(sub["id"].astype(int).tolist())
-                matrix_types.append(sub["type_label"].astype(str).tolist())
-            layer_method_used = f"{best['tag']}::{best['winner']}"
-    else:
-        for idx in chosen_layers:
-            sub = df.iloc[idx].sort_values("cx")
-            matrix_ids.append(sub["id"].astype(int).tolist())
-            matrix_types.append(sub["type_label"].astype(str).tolist())
-        layer_method_used = f"{best['tag']}::{best['winner']}"
+    for idx in chosen_layers:
+        sub = df.iloc[idx].sort_values("cx")
+        matrix_ids.append(sub["id"].astype(int).tolist())
+        matrix_types.append(sub["type_label"].astype(str).tolist())
+    # else:
+    #     for idx in chosen_layers:
+    #         sub = df.iloc[idx].sort_values("cx")
+    #         matrix_ids.append(sub["id"].astype(int).tolist())
+    #         matrix_types.append(sub["type_label"].astype(str).tolist())
+    #     layer_method_used = f"{best['tag']}::{best['winner']}"
+
+    # Optionally build column-based matrix for middle-front but DO NOT overwrite regular results
+    column_matrix_ids = None
+    column_matrix_types = None
+    column_method_used = None
+    column_matrix_debug: Dict[str, Any] = {"built": False}
+
+    if bool(middle_front):
+        col_ids, col_types, col_dbg = build_matrix_from_columns(df, k=3, n_init=12)
+        column_matrix_debug = col_dbg or {"built": False}
+        if col_ids is not None:
+            column_matrix_ids = col_ids
+            column_matrix_types = col_types
+            column_method_used = f"{best['tag']}::middle_front_columns"
+    layer_method_used = f"{best['tag']}::{best['winner']}"
 
     return {
         "num_layers": len(chosen_layers),
-        "layer_method_used": f"{best['tag']}::{best['winner']}",
+        "layer_method_used": layer_method_used,
         "agree_A_B": bool(best["agree_internal"]),
         "matrix_ids": matrix_ids,
         "matrix_types": matrix_types,
         "width_mode": width_info["width_mode"],
         "middle_front": bool(middle_front),
+        # expose column build outputs \+ debug
+        "column_matrix_ids": column_matrix_ids,
+        "column_matrix_types": column_matrix_types,
+        "column_method_used": column_method_used,
+        "column_matrix_built": bool(column_matrix_types),
+        "column_matrix_debug": column_matrix_debug,
         "debug": {
+            "column_matrix_debug": column_matrix_debug,
             "H": H,
             "median_h": median_h,
             "median_w": w_med,
@@ -1087,6 +1181,9 @@ def build_pallet_side_matrices(
     debug_by_side: Dict[str, Any] = {}
     side_codes_found: Dict[str, str] = {}
 
+    saved_column_matrices_types: Dict[str, List[List[str]]] = {}
+    saved_column_matrices_ids: Dict[str, List[List[int]]] = {}
+
     for det in sorted(det_paths):
         code = _extract_side_code_from_name(det)
         if not code:
@@ -1099,6 +1196,13 @@ def build_pallet_side_matrices(
         img = _pair_detection_with_image(det, img_paths)
         res = analyze_pallet(det, image_path=img, params=params)
 
+        col_types = res.get("column_matrix_types")
+        col_ids = res.get("column_matrix_ids")
+        if col_types is not None:
+            saved_column_matrices_types[side_name] = col_types
+        if col_ids is not None:
+            saved_column_matrices_ids[side_name] = col_ids
+
         matrices[side_name] = res.get("matrix_types", [])
         side_codes_found[side_name] = code
         debug_by_side[side_name] = {
@@ -1110,6 +1214,10 @@ def build_pallet_side_matrices(
             "agree_A_B": res.get("agree_A_B"),
             "width_mode": res.get("width_mode"),
             "middle_front": bool(res.get("middle_front", False)),
+            "column_matrix_types": res.get("column_matrix_types"),
+            "column_matrix_ids": res.get("column_matrix_ids"),
+            "column_method_used": res.get("column_method_used"),
+            "column_matrix_built": bool(res.get("column_matrix_types")),
         }
 
     ordered_sides = [_SIDE_CODE_TO_NAME[c] for c in _ORDERED_CODES]
@@ -1118,6 +1226,26 @@ def build_pallet_side_matrices(
         [side for side, dbg in debug_by_side.items() if bool(dbg.get("middle_front"))],
         key=lambda s: ordered_sides.index(s) if s in ordered_sides else 10**9,
     )
+    # partial_result = {
+    #     "matrices_by_side": {s: matrices.get(s) for s in ordered_sides if s in matrices},
+    #     "sides_found": [s for s in ordered_sides if s in matrices],
+    # }
+    partial_result = {
+        "matrices_by_side": {s: matrices.get(s) for s in ordered_sides if s in matrices},
+        "sides_found": [s for s in ordered_sides if s in matrices],
+        "sides_middle_front": sides_middle_front,  # <-- ADD this key so decide_grid_based knows which to ignore
+    }
+    grid_info = decide_grid_based(partial_result)
+    if grid_info.get("gridbased", 0) == 1 and sides_middle_front:
+        for side in sides_middle_front:
+            if side in saved_column_matrices_types:
+                matrices[side] = saved_column_matrices_types[side]
+                prev_layer_used = debug_by_side.get(side, {}).get("layer_method_used")
+                debug_by_side[side]["layer_method_used"] = (
+                    f"{prev_layer_used}::middle_front_columns" if prev_layer_used else "middle_front_columns"
+                )
+                debug_by_side[side]["num_layers"] = len(saved_column_matrices_types[side])
+
     middle_front_pallet = any(bool(dbg.get("middle_front")) for dbg in debug_by_side.values())
 
     return {
@@ -1216,64 +1344,113 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     """
     _ = main(argv=argv)
     return 0
-
+# python
 def decide_grid_based(result: dict) -> dict:
     """
-    Return {'gridbased': 1|0, 'reason': str}.
-    Uses matrices_by_side with layers ordered top->bottom.
+    Decide if a pallet is grid-based.
+    - Respects an optional `sides_middle_front` list in `result` (or infers from debug_by_side).
+    - RULES 2 and 3 operate only on sides that are NOT middle-front.
+    - RULE 4 compares only Side1 vs Side3 and Side2 vs Side4, skipping pairs where either side is middle-front.
+    Returns a dict with 'gridbased' (0/1), 'reason', and diagnostics.
     """
-    ordered = ["Side1", "Side2", "Side3", "Side4"]
-    mats = (result.get("matrices_by_side") or {})
-    present = [s for s in ordered if s in mats]
-    if len(present) != 4:
-        return {"gridbased": 0, "reason": f"{len(present)} sides detected: {present}"}
+    matrices_by_side: dict = result.get("matrices_by_side", {}) or {}
+    sides_found: list = result.get("sides_found", list(matrices_by_side.keys()) or [])
+    middle_front_set = set(result.get("sides_middle_front", []) or {})
+    if not middle_front_set and isinstance(result.get("debug_by_side"), dict):
+        middle_front_set = {
+            s for s, dbg in result["debug_by_side"].items() if isinstance(dbg, dict) and bool(dbg.get("middle_front"))
+        }
+    failed_pairs = []
+    failed_sides = set()
 
-    counts = {s: [len(layer) for layer in mats.get(s, [])] for s in ordered}
+    def side_stats(side: str):
+        mat = matrices_by_side.get(side) or []
+        n_rows = len(mat)
+        row_lens = [len(r) if isinstance(r, list) else 0 for r in mat]
+        max_cols = max(row_lens) if row_lens else 0
+        med_cols = int(np.median(row_lens)) if row_lens else 0
+        return {"n_rows": n_rows, "max_cols": max_cols, "med_cols": med_cols, "row_lens": row_lens}
 
-    # Rule 2: per-side cols constant except top 2 layers allowed to differ
-    for s, c in counts.items():
-        if not c:
+    stats_all = {s: side_stats(s) for s in sides_found}
+    non_middle_sides = [s for s in sides_found if s not in middle_front_set]
+    stats_non_middle = {s: stats_all[s] for s in non_middle_sides}
+
+    if not non_middle_sides:
+        return {"gridbased": 0, "reason": "no_non_middle_sides", "middle_front_sides": list(middle_front_set)}
+
+    rule1 = any(v["max_cols"] >= 3 for v in stats_all.values())
+
+    count_sides_with_3rows = sum(1 for v in stats_non_middle.values() if v["n_rows"] >= 3)
+    rule2 = count_sides_with_3rows >= 2
+
+    nrows_list = [v["n_rows"] for v in stats_non_middle.values()]
+    if nrows_list:
+        med = float(np.median(nrows_list))
+        disp = float(np.median([abs(x - med) for x in nrows_list]))
+        rule3 = disp <= 1.5 and med >= 2
+    else:
+        rule3 = False
+
+    # Only check the canonical pairs and skip if either side is middle-front or missing
+    pairs_to_check = [("Side1", "Side3"), ("Side2", "Side4")]
+    similar_pairs = 0
+    total_pairs = 0
+    for a, b in pairs_to_check:
+        # skip if either side is reported as middle front
+        if a in middle_front_set or b in middle_front_set:
             continue
-        tail = c[2:] if len(c) > 2 else []
-        if tail and len(set(tail)) > 1:
-            layers_str = ", ".join(f"L{i+1}:{v}" for i, v in enumerate(c))
-            return {"gridbased": 0, "reason": f"cols per layer differ in side {s} - {layers_str}"}
+        # skip if either side is not present in stats
+        if a not in stats_all or b not in stats_all:
+            continue
+        sa = stats_all[a]
+        sb = stats_all[b]
+        total_pairs += 1
+        row_diff = abs(sa["n_rows"] - sb["n_rows"])
+        med_col_diff = abs(sa["med_cols"] - sb["med_cols"])
+        if row_diff <= 1 and med_col_diff <= 1:
+            similar_pairs += 1
+        else:
+            failed_pairs.append(
+                f"{a} vs {b}: n_rows {sa['n_rows']} vs {sb['n_rows']}, med_cols {sa['med_cols']} vs {sb['med_cols']}"
+            )
+            failed_sides.update([a, b])
 
-    # Rule 3: layers counts across sides must be all equal or two values differing by 1
-    lens = [len(counts[s]) for s in ordered]
-    uniq = sorted(set(lens))
-    if not (len(uniq) == 1 or (len(uniq) == 2 and abs(uniq[0] - uniq[1]) == 1)):
-        parts = ", ".join(f"{s}:{len(counts[s])}" for s in ordered)
-        return {"gridbased": 0, "reason": f"layers conflicts ({parts})"}
+    pairwise_similarity_ratio = (similar_pairs / total_pairs) if total_pairs else 0.0
+    rule4 = pairwise_similarity_ratio >= 0.25
 
-    # Rule 4 & 5: front/back and left/right must match (except top 2)
-    def compare_pair(a: str, b: str):
-        ca = counts[a][2:] if len(counts[a]) > 2 else []
-        cb = counts[b][2:] if len(counts[b]) > 2 else []
-        if not ca and not cb:
-            return True, None
-        mlen = min(len(ca), len(cb))
-        if mlen and ca[:mlen] != cb[:mlen]:
-            return False, f"cols mismatch between {a} and {b} ignoring top2: {ca} vs {cb}"
-        # if one side has extra lower layers, Rule 3 already validated acceptable layer counts
-        return True, None
+    gridbased = 1 if (rule4 and (rule1 or rule2 or rule3)) else 0
 
-    ok, reason = compare_pair("Side1", "Side3")
-    if not ok:
-        return {"gridbased": 0, "reason": reason}
-    ok, reason = compare_pair("Side2", "Side4")
-    if not ok:
-        return {"gridbased": 0, "reason": reason}
+    if gridbased:
+        reason = "ok"
+    else:
+        failed = []
+        if not rule4:
+            failed.append("rule4_pairwise_similarity_failed")
+        if not (rule1 or rule2 or rule3):
+            failed.append("no_supporting_rule1_2_3")
+        reason = " & ".join(failed) if failed else "undetermined"
 
-    return {"gridbased": 1, "reason": "ok"}
+    return {
+        "failed_pairs": failed_pairs,
+        "failed_sides": sorted(list(failed_sides)),
+        "gridbased": int(gridbased),
+        "reason": reason,
+        "rule1_any_side_many_columns": bool(rule1),
+        "rule2_multiple_non_middle_have_3plus_rows": bool(rule2),
+        "rule3_non_middle_rowcount_dispersion_small": bool(rule3),
+        "rule4_pairwise_similarity_ratio_non_middle": float(pairwise_similarity_ratio),
+        "middle_front_sides": sorted(list(middle_front_set)),
+        "sides_evaluated": non_middle_sides,
+        "side_stats": stats_all,
+    }
 
 if __name__ == "__main__":
     # Example local run (kept similar to V8, but guarded by __main__).
     main_result = main(
         # pallet_id="1768355479",
-        # pallet_id="1768240129", -- middle front
-        pallet_id="1768351915",
-        # pallet_id ="1768355562", -- grid
+        pallet_id="1768240129", # middle front
+        #pallet_id="1768351915", #non grid
+        # pallet_id ="1768355562", # grid
         root_dir=r"C:\Users\sesa655336\Downloads\Images_train_ASC",
         max_incomplete_layers_from_top=2,
     )
@@ -1287,3 +1464,54 @@ if __name__ == "__main__":
 
     grid_info = decide_grid_based(main_result)
     print(f"grid_based: {grid_info['gridbased']}, reason: {grid_info['reason']}")
+    print(f"grid_based: {grid_info['gridbased']}, reason: {grid_info.get('reason', '')}")
+    if grid_info.get("failed_sides"):
+        print("failed_sides:", grid_info["failed_sides"])
+    if grid_info.get("failed_pairs"):
+        print("failed_pairs:")
+        for p in grid_info["failed_pairs"]:
+            print("  ", p)
+
+    # dbg_by_side = main_result.get("debug_by_side", {})
+    # for side in sides_middle_front:
+    #     d = dbg_by_side.get(side, {})
+    #     print(f"{side} - middle_front (layer detector): {d.get('middle_front')}")
+    #     if d.get("column_matrix_built"):
+    #         print(f"{side} - column_method_used: {d.get('column_method_used')}")
+    #         print(f"{side} - column_matrix_types: {d.get('column_matrix_types')}")
+    #         print(f"{side} - column_matrix_ids: {d.get('column_matrix_ids')}")
+    #     else:
+    #         print(f"{side} - no column-based matrix built")
+    dbg_by_side = main_result.get("debug_by_side", {}) or {}
+    for side in sides_middle_front:
+        d = dbg_by_side.get(side, {}) or {}
+        print(f"{side} - middle_front (layer detector): {d.get('middle_front')}")
+
+        # detailed column build debug (returned by build_matrix_from_columns)
+        col_dbg = d.get("column_matrix_debug") or {}
+        if col_dbg:
+            print(f"{side} - column_matrix_debug.built: {col_dbg.get('built')}")
+            if not col_dbg.get("built"):
+                print(f"{side} - column_matrix_debug.reason: {col_dbg.get('reason')}")
+            print(f"{side} - requested_k: {col_dbg.get('requested_k')}, n_points: {col_dbg.get('n_points')}")
+            cx_sum = col_dbg.get("cx_summary")
+            if cx_sum:
+                print(
+                    f"{side} - cx_summary: min={cx_sum.get('min')}, max={cx_sum.get('max')}, unique_approx={cx_sum.get('unique_approx')}"
+                )
+            kmeans = col_dbg.get("kmeans")
+            if kmeans:
+                print(
+                    f"{side} - kmeans.centers: {kmeans.get('centers')}, counts: {kmeans.get('counts')}, sse: {kmeans.get('sse')}")
+            print(
+                f"{side} - empty_columns: {col_dbg.get('empty_columns')}, stacks_sizes: {col_dbg.get('stacks_sizes')}, rows: {col_dbg.get('rows')}")
+        else:
+            print(f"{side} - no column_matrix_debug available")
+
+        # the column matrix results (if built and saved in debug_by_side)
+        if d.get("column_matrix_built"):
+            print(f"{side} - column_method_used: {d.get('column_method_used')}")
+            print(f"{side} - column_matrix_types: {d.get('column_matrix_types')}")
+            print(f"{side} - column_matrix_ids: {d.get('column_matrix_ids')}")
+        else:
+            print(f"{side} - no column-based matrix built")

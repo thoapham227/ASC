@@ -13,7 +13,7 @@ CURRENT_ORDER = ["Side1", "Side2", "Side3", "Side4"]  # clockwise
 ALLOWED_TOKENS = {"w", "l", "s"}
 
 
-def load_standard_json(path: str = "nongrid_pallet_standard_matrix.json") -> Dict[str, Dict[str, Any]]:
+def load_standard_json(path: str = "deprecated_nongrid_pallet_standard_matrix.json") -> Dict[str, Dict[str, Any]]:
     with open(path, "r", encoding="utf-8") as f:
         standard = json.load(f)
     validate_standard(standard)
@@ -377,7 +377,7 @@ def print_rule_based_result(res: Dict[str, Any]) -> None:
     _print_type_block(best, header_prefix="*")
 
 if __name__ == "__main__":
-    STANDARD = load_standard_json("nongrid_pallet_standard_matrix.json")
+    STANDARD = load_standard_json("deprecated_nongrid_pallet_standard_matrix.json")
 
     # current = {
     #     "Side1": [["s"], ["s"], ["s"], ["s"]],

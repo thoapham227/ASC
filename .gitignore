@@ -14,3 +14,17 @@ eggs/
 .vscode/
 .idea/
 
+# Virtual environments
+.venv/
+
+# Generated output
+display_output/
+
+# Sample data (local-only, not pushed)
+sample/
+
+# Local notes (not pushed)
+CLAUDE.md
+current_work.md
+.claude/
+

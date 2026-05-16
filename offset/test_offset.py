@@ -1,4 +1,4 @@
-from off_set_function_v1 import Config, aggregate_depth_offsets
+from offset_core import Config, aggregate_depth_offsets
 import os
 
 # Try to load .env (use python-dotenv if available, otherwise simple fallback)
@@ -61,7 +61,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-from off_set_function_v1 import Config, compute_roi_bounds
+from offset_core import Config, compute_roi_bounds
 
 arr = df_off_set_usable.to_numpy(dtype=np.float64)
 h, w = arr.shape
