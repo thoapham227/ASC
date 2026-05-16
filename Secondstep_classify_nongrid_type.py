@@ -308,7 +308,7 @@ def _wls_match_side(
                 "perfect": False, "unmatched_rows": 0, "total_rows": take,
                 "cur_uniform": cur_uniform, "cur_token": cur_tok,
                 "std_uniform": std_uniform, "std_token": std_tok}
-    unmatched = 0
+    unmatched_layers_from_bottom: List[int] = []
     for i in range(take):
         cur_row = cur_rows[cur_start + i]
         std_row = std_rows[std_start + i]
@@ -317,12 +317,17 @@ def _wls_match_side(
         if len(cur_row) != len(std_row) or any(
             a != b for a, b in zip(cur_row, std_row)
         ):
-            unmatched += 1
+            # Block is top->bottom (i=0 topmost). Convert to 1-based
+            # layer-from-bottom index so the caller can report
+            # "layers 1, 2, 3 didn't match" in pallet-bottom terms.
+            unmatched_layers_from_bottom.append(take - i)
+    unmatched = len(unmatched_layers_from_bottom)
     return {
         "passed": unmatched <= MAX_UNMATCHED_WLS_ROW_PER_SIDE_NONTOP2,
         "mode": "checked",
         "perfect": unmatched == 0,
         "unmatched_rows": unmatched,
+        "unmatched_layers_from_bottom": sorted(unmatched_layers_from_bottom),
         "total_rows": take,
     }
 
@@ -743,11 +748,54 @@ def run_pipeline(
     print(f"pallet_id={pallet_id}")
     print(f"sides_found={sides_found}")
     print(f"gridbased={gridbased}  reason={grid_info.get('reason')}")
-    print(f"middle_front_pallet={firststep_out.get('middle_front_pallet')}  "
-          f"sides_middle_front={firststep_out.get('sides_middle_front')}")
+    print(f"middle_front_back_pallet={firststep_out.get('middle_front_back_pallet')}  "
+          f"sides_middle_front_back={firststep_out.get('sides_middle_front_back')}")
     print("Matrices by side (top->bottom rows):")
     for side, mat in (firststep_out.get("matrices_by_side") or {}).items():
         print(f"  {side}: {mat}")
+
+    # Incomplete-data gate. All four stack-view sides (Side1..Side4) are
+    # load-bearing inputs -- grid rules can't fire confidently without
+    # them, and step 2's test 2 (4/4 shape) can't pass either. Short-
+    # circuit here with a clear reason so the failure isn't blamed on
+    # the classifier later.
+    missing_sides = [s for s in CURRENT_ORDER if s not in sides_found]
+    if missing_sides:
+        reason = f"incomplete data: missing {missing_sides}"
+        print(f"\n[gate] {reason} -- skipping steps 2/3/4.")
+        summary = {
+            "pallet_id": str(pallet_id),
+            "gridbased": gridbased,
+            "box_count_per_layer": [],
+            "per_layer_capacity": 0,
+            "n_layers": 0,
+            "source": "incomplete_data",
+            "matched_type": None,
+            "rotation": None,
+            "mapping": None,
+            "front_width": None,
+            "depth": None,
+        }
+        step3 = {
+            "pallet_id": str(pallet_id),
+            "violate": True,
+            "reason": reason,
+            "total_box_count": -999,
+        }
+        step4 = {
+            "pallet_id": str(pallet_id),
+            "total_box_count": -999,
+            "violate": True,
+            "reason": reason,
+            "source": "incomplete_data",
+        }
+        return {
+            "firststep": firststep_out,
+            "classification": None,
+            "summary": summary,
+            "step3": step3,
+            "step4": step4,
+        }
 
     classification: Optional[Dict[str, Any]] = None
     if gridbased == 1:
@@ -913,10 +961,17 @@ def main(
 
 
 if __name__ == "__main__":
-    # Defaults match the firststep __main__ examples; override via CLI.
+    # Quick IDE-run default: read from .env's PALLET_DATA_ROOT. Override
+    # by passing CLI args (pallet_id, root_dir).
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+    import os as _os
     main(
-        # pallet_id="1768240129",  # middle-front (grid-based -> step2 skipped)
+        # pallet_id="1768240129",  # middle-front-back (grid-based -> step2 skipped)
         pallet_id="1768351915",    # non-grid #type 1?
         # pallet_id="1768355562",  # grid (step2 skipped)
-        root_dir=r"C:\Users\sesa655336\Downloads\Images_train_ASC",
+        root_dir=_os.environ.get("PALLET_DATA_ROOT", "").strip(),
     )

@@ -12,18 +12,23 @@ Behavior-preserving simplifications:
 - Slim analyze_pallet's debug subtree (keep only fields used downstream).
 
 Behavioral changes (intentional, agreed):
-- detect_middle_front is stricter:
+- detect_middle_front_back is stricter and symmetric:
     * column counts must be balanced (max - min <= 1)
-    * center column must be strictly largest (mid > max(left, right) * area_ratio)
+    * center column must be a clear outlier vs both sides -- either much
+      larger (middle closer to camera, "front") OR much smaller (middle
+      farther, "back"). Either direction implies perspective offset
+      between the middle and side columns' cy, which breaks row-based
+      layer clustering. Column-based matrix build handles both
+      directions identically.
 - analyze_pallet returns a SINGLE matrix (rows top->bottom, cols left->right):
-    * middle_front side -> column-based matrix (k columns by cx kmeans,
+    * middle_front_back side -> column-based matrix (k columns by cx kmeans,
       bottom-aligned with None padding at the top of shorter columns)
-    * other sides       -> layer-based matrix (one row per detected layer)
+    * other sides            -> layer-based matrix (one row per detected layer)
   No more dual-matrix + post-hoc swap.
-- build_pallet_side_matrices short-circuits gridbased=1 if any side is middle_front
-  (domain rule: middle_front implies grid).
-- decide_grid_based no longer carries middle_front-handling logic; caller filters
-  the input so it only sees normal sides.
+- build_pallet_side_matrices short-circuits gridbased=1 if any side is
+  middle_front_back (domain rule: middle_front_back implies grid).
+- decide_grid_based no longer carries middle_front_back-handling logic;
+  caller filters the input so it only sees normal sides.
 
 All math/parameters that were preserved in V9 (kmeans_1d_k, decide_two_type,
 detect_layers_cluster, score_layers, label_width_types, slant correction,
@@ -340,14 +345,29 @@ def score_layers(
 # Middle-front detection (strict)
 # --------------------------------------------------------------------
 
-def detect_middle_front(
+def detect_middle_front_back(
     df: pd.DataFrame,
     min_per_col: int = 3,
     area_ratio_thresh: float = 1.18,
     w_ratio_thresh: float = 1.10,
     h_ratio_thresh: float = 1.05,
+    cluster_gap_min_frac: float = 0.5,
     spread_mode: str = "mad",
 ) -> Tuple[bool, Dict[str, Any]]:
+    """Detect sides with a 3-column structure where the middle column is
+    physically offset in depth (closer to OR farther from the camera).
+
+    Two directions:
+      - "front": middle column is closer -> middle boxes appear larger.
+      - "back":  middle column is farther -> middle boxes appear smaller.
+
+    Both physical cases produce the same problem for layer detection:
+    the middle column's cy is perspective-offset from the side columns'
+    cy at the same physical layer, so row-based clustering fails. The
+    fix is the same in both cases: use column-based matrix build. So we
+    fire the flag for either direction and let downstream code handle
+    both identically.
+    """
     if len(df) < 9:
         return False, {"reason": "too_few_boxes"}
 
@@ -386,39 +406,88 @@ def detect_middle_front(
     if max(counts) - min(counts) > 1:
         return False, {"reason": "unbalanced_columns", "counts": counts, "stats": stats}
 
+    # Guard 3: cluster centers must be far enough apart to plausibly
+    # represent distinct columns. Two adjacent columns of touching
+    # (non-overlapping) boxes have centers ~1.0 * box_width apart, so a
+    # gap < 0.5 * box_width would require >50% overlap -- not physical.
+    # This rejects false positives where YOLO produces one wide
+    # detection per layer and k=3 kmeans splits the cx noise band into
+    # three artificial sub-clusters.
+    centers_sorted = sorted(s["cx_center"] for s in stats)
+    gaps = [centers_sorted[i + 1] - centers_sorted[i] for i in range(2)]
+    min_gap = min(gaps)
+    median_w = float(np.median(w))
+    gap_to_w = min_gap / (median_w + 1e-9)
+    if gap_to_w < cluster_gap_min_frac:
+        return False, {
+            "reason": "cluster_centers_too_close",
+            "min_gap": float(min_gap),
+            "median_box_width": median_w,
+            "gap_to_width_ratio": float(gap_to_w),
+            "cluster_gap_min_frac": cluster_gap_min_frac,
+            "centers": centers_sorted,
+            "stats": stats,
+        }
+
     left, mid, right = stats[0], stats[1], stats[2]
-    side_area = max(left["area_med"], right["area_med"])
-    side_w = max(left["w_med"], right["w_med"])
-    side_h = max(left["h_med"], right["h_med"])
+    # "front" case uses max(side) so mid must beat the bigger side too.
+    # "back" case uses min(side) so mid must be smaller than the smaller
+    # side -- both directions require the middle to be a clear outlier
+    # against BOTH sides, not just one.
+    side_area_max = max(left["area_med"], right["area_med"])
+    side_area_min = min(left["area_med"], right["area_med"])
+    side_w_max = max(left["w_med"], right["w_med"])
+    side_w_min = min(left["w_med"], right["w_med"])
+    side_h_max = max(left["h_med"], right["h_med"])
+    side_h_min = min(left["h_med"], right["h_med"])
 
-    area_ratio = mid["area_med"] / (side_area + 1e-9)
-    w_ratio = mid["w_med"] / (side_w + 1e-9)
-    h_ratio = mid["h_med"] / (side_h + 1e-9)
-
-    # Guard 3: center column must be the largest (not just plausibly large).
-    # Combined into the area_ratio threshold check below.
-    flag = (
+    # Front case (middle bigger than both sides).
+    area_ratio_front = mid["area_med"] / (side_area_max + 1e-9)
+    w_ratio_front = mid["w_med"] / (side_w_max + 1e-9)
+    h_ratio_front = mid["h_med"] / (side_h_max + 1e-9)
+    front_ok = (
         mid["area_med"] >= left["area_med"]
         and mid["area_med"] >= right["area_med"]
-        and area_ratio >= area_ratio_thresh
-        and (w_ratio >= w_ratio_thresh or h_ratio >= h_ratio_thresh)
+        and area_ratio_front >= area_ratio_thresh
+        and (w_ratio_front >= w_ratio_thresh or h_ratio_front >= h_ratio_thresh)
     )
+
+    # Back case (middle smaller than both sides) -- mirror of front.
+    area_ratio_back = side_area_min / (mid["area_med"] + 1e-9)
+    w_ratio_back = side_w_min / (mid["w_med"] + 1e-9)
+    h_ratio_back = side_h_min / (mid["h_med"] + 1e-9)
+    back_ok = (
+        mid["area_med"] <= left["area_med"]
+        and mid["area_med"] <= right["area_med"]
+        and area_ratio_back >= area_ratio_thresh
+        and (w_ratio_back >= w_ratio_thresh or h_ratio_back >= h_ratio_thresh)
+    )
+
+    flag = bool(front_ok or back_ok)
+    direction = "front" if front_ok else ("back" if back_ok else "none")
 
     dbg = {
         "centers": centers.tolist(),
         "counts": counts,
-        "area_ratio": float(area_ratio),
-        "w_ratio": float(w_ratio),
-        "h_ratio": float(h_ratio),
+        "direction": direction,
+        "area_ratio_front": float(area_ratio_front),
+        "w_ratio_front": float(w_ratio_front),
+        "h_ratio_front": float(h_ratio_front),
+        "area_ratio_back": float(area_ratio_back),
+        "w_ratio_back": float(w_ratio_back),
+        "h_ratio_back": float(h_ratio_back),
+        "gap_to_width_ratio": float(gap_to_w),
+        "median_box_width": float(median_w),
         "thresholds": {
             "min_per_col": min_per_col,
             "area_ratio_thresh": area_ratio_thresh,
             "w_ratio_thresh": w_ratio_thresh,
             "h_ratio_thresh": h_ratio_thresh,
+            "cluster_gap_min_frac": cluster_gap_min_frac,
         },
         "stats": stats,
     }
-    return bool(flag), dbg
+    return flag, dbg
 
 
 # --------------------------------------------------------------------
@@ -440,7 +509,7 @@ def build_matrix_from_layers(df: pd.DataFrame, layers: List[List[int]]) -> Tuple
 def build_matrix_from_columns(
     df: pd.DataFrame, k: int = 3, n_init: int = 12,
 ) -> Tuple[Optional[List[List[Optional[int]]]], Optional[List[List[str]]], Dict[str, Any]]:
-    """For middle-front sides: split boxes into k columns (cx kmeans), stack each column
+    """For middle-front-back sides: split boxes into k columns (cx kmeans), stack each column
     top->bottom by cy asc, then compose rows top->bottom across all columns.
 
     Columns are **bottom-aligned**: when a column is shorter than the
@@ -526,11 +595,18 @@ class Params:
     width_ratio_min: float = 1.20
     width_sep_mult: float = 2.0
 
-    # middle-front detector (strict)
-    middle_front_min_per_col: int = 3
-    middle_front_area_ratio: float = 1.18
-    middle_front_w_ratio: float = 1.10
-    middle_front_h_ratio: float = 1.05
+    # middle-front-or-back detector (3-column with perspective offset,
+    # either direction)
+    middle_front_back_min_per_col: int = 3
+    middle_front_back_area_ratio: float = 1.18
+    middle_front_back_w_ratio: float = 1.10
+    middle_front_back_h_ratio: float = 1.05
+    # min gap between adjacent cluster centers (as a fraction of the
+    # median box width). Rejects false positives where k=3 splits the
+    # cx-noise band of wide single-row detections into 3 artificial
+    # sub-clusters. 0.5 = "boxes would have to overlap by 50%" -- not
+    # physical for two distinct columns.
+    middle_front_back_cluster_gap_min_frac: float = 0.5
 
 
 # --------------------------------------------------------------------
@@ -566,25 +642,26 @@ def analyze_pallet(
     )
     df["type_label"] = type_labels
 
-    # Middle-front detection
-    middle_front, mf_dbg = detect_middle_front(
+    # Middle-front-or-back detection (3-column perspective, either dir)
+    middle_front_back, mf_dbg = detect_middle_front_back(
         df,
-        min_per_col=params.middle_front_min_per_col,
-        area_ratio_thresh=params.middle_front_area_ratio,
-        w_ratio_thresh=params.middle_front_w_ratio,
-        h_ratio_thresh=params.middle_front_h_ratio,
+        min_per_col=params.middle_front_back_min_per_col,
+        area_ratio_thresh=params.middle_front_back_area_ratio,
+        w_ratio_thresh=params.middle_front_back_w_ratio,
+        h_ratio_thresh=params.middle_front_back_h_ratio,
+        cluster_gap_min_frac=params.middle_front_back_cluster_gap_min_frac,
         spread_mode=params.spread_mode,
     )
 
     # Build the right matrix for this side
-    if middle_front:
+    if middle_front_back:
         matrix_ids, matrix_types, col_dbg = build_matrix_from_columns(df, k=3, n_init=12)
         if matrix_ids is None:
             # Fallback to layer build if column kmeans somehow failed.
-            middle_front = False
+            middle_front_back = False
             mf_dbg = {**mf_dbg, "demoted_reason": "column_build_failed", "column_debug": col_dbg}
 
-    if not middle_front:
+    if not middle_front_back:
         H = get_image_height(image_path, df)
         median_h = float(np.median(df["h"].to_numpy(dtype=float)))
         cx = df["cx"].to_numpy(dtype=float)
@@ -619,7 +696,7 @@ def analyze_pallet(
         layer_dbg = {"H": H, "median_h": median_h, "xspan": xspan, "median_w": w_med,
                      "corr_abs_cx_cy": c, "slant_used": bool(use_slant)}
     else:
-        method_used = "middle_front_columns"
+        method_used = "middle_front_back_columns"
         layer_dbg = {}
 
     return {
@@ -627,10 +704,10 @@ def analyze_pallet(
         "matrix_ids": matrix_ids,
         "matrix_types": matrix_types,
         "method_used": method_used,
-        "middle_front": bool(middle_front),
+        "middle_front_back": bool(middle_front_back),
         "width_mode": width_info["width_mode"],
         "debug": {
-            "middle_front_debug": mf_dbg,
+            "middle_front_back_debug": mf_dbg,
             "layer_debug": layer_dbg,
             "width_debug": width_info.get("width_debug"),
             "params": params.__dict__,
@@ -832,9 +909,9 @@ def _row_widths_consistent(mat: List[List[Any]], top_skip: int = _TOP_LAYERS_INC
 
 def decide_grid_based(matrices_by_side: Dict[str, List[List[Any]]]) -> Dict[str, Any]:
     """
-    Pure grid-based check, no middle-front handling.
-    Caller MUST exclude middle-front sides before calling, OR short-circuit
-    gridbased=1 when any side is middle-front (per domain rule).
+    Pure grid-based check, no middle-front-back handling.
+    Caller MUST exclude middle-front-back sides before calling, OR short-
+    circuit gridbased=1 when any side is middle-front-back (per domain rule).
 
     Rules:
       1. At least one side has >=3 columns (max row length >=3).
@@ -965,7 +1042,7 @@ def build_pallet_side_matrices(
             "side_code": code,
             "num_layers": res["num_layers"],
             "method_used": res["method_used"],
-            "middle_front": res["middle_front"],
+            "middle_front_back": res["middle_front_back"],
             "width_mode": res["width_mode"],
             "debug": res["debug"],
         }
@@ -974,14 +1051,16 @@ def build_pallet_side_matrices(
     matrices_ordered = {s: matrices[s] for s in sides_found}
     matrix_ids_ordered = {s: matrix_ids_by_side[s] for s in sides_found}
 
-    sides_middle_front = [s for s in sides_found if debug_by_side[s]["middle_front"]]
+    sides_middle_front_back = [
+        s for s in sides_found if debug_by_side[s]["middle_front_back"]
+    ]
 
-    # Domain rule: middle_front implies grid-based.
-    if sides_middle_front:
+    # Domain rule: middle_front_back implies grid-based.
+    if sides_middle_front_back:
         grid_info = {
             "gridbased": 1,
-            "reason": "middle_front_implies_grid",
-            "sides_middle_front": sides_middle_front,
+            "reason": "middle_front_back_implies_grid",
+            "sides_middle_front_back": sides_middle_front_back,
         }
     else:
         # Grid-based decision uses ONLY stack-view sides (Side1-4).
@@ -992,7 +1071,7 @@ def build_pallet_side_matrices(
             s: matrices_ordered[s] for s in sides_found if s in _STACK_VIEW_SIDES
         }
         grid_info = decide_grid_based(stack_matrices)
-        grid_info["sides_middle_front"] = []
+        grid_info["sides_middle_front_back"] = []
         grid_info["sides_evaluated_for_grid"] = list(stack_matrices.keys())
 
     # For grid-based pallets, also compute the per-layer box count
@@ -1011,8 +1090,8 @@ def build_pallet_side_matrices(
         "matrices_by_side": matrices_ordered,
         "matrix_ids_by_side": matrix_ids_ordered,
         "side_codes_found": side_codes_found,
-        "middle_front_pallet": bool(sides_middle_front),
-        "sides_middle_front": sides_middle_front,
+        "middle_front_back_pallet": bool(sides_middle_front_back),
+        "sides_middle_front_back": sides_middle_front_back,
         "grid_info": grid_info,
         "debug_by_side": debug_by_side,
         "num_detection_files_found": len(det_paths),
@@ -1049,11 +1128,18 @@ def main(
 
 
 if __name__ == "__main__":
+    # Quick IDE-run default: read from .env's PALLET_DATA_ROOT. Override
+    # by passing CLI args (pallet_id, root_dir).
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
     main_result = main(
-        #pallet_id="1768240129",  # middle front
+        #pallet_id="1768240129",  # middle-front-back
         pallet_id="1768351915", #non grid
         # pallet_id ="1768355562", # grid
-        root_dir=r"C:\Users\sesa655336\Downloads\Images_train_ASC",
+        root_dir=os.environ.get("PALLET_DATA_ROOT", "").strip(),
     )
 
     print("\nMatrices by side:")
@@ -1062,5 +1148,5 @@ if __name__ == "__main__":
 
     gi = main_result["grid_info"]
     print(f"\ngridbased={gi['gridbased']}  reason={gi['reason']}")
-    print(f"middle_front_pallet={main_result['middle_front_pallet']}  "
-          f"sides_middle_front={main_result['sides_middle_front']}")
+    print(f"middle_front_back_pallet={main_result['middle_front_back_pallet']}  "
+          f"sides_middle_front_back={main_result['sides_middle_front_back']}")

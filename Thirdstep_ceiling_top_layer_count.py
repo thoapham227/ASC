@@ -15,8 +15,8 @@ Inputs
 - ``summary`` dict from step 2's ``run_pipeline`` (has gridbased,
   ``box_count_per_layer`` with -1 / -99 sentinels, ``n_layers``,
   ``per_layer_capacity``, ``source``).
-- ``pallet_id`` and ``root_dir`` (the PALLET_W_DEPTH_FOLDER tree).
-- ``.env`` provides OFFSET_CSV, PALLET_W_DEPTH_FOLDER (default for
+- ``pallet_id`` and ``root_dir`` (the PALLET_DATA_ROOT tree).
+- ``.env`` provides OFFSET_CSV, PALLET_DATA_ROOT (default for
   root_dir), and total_Depth_from_camera_to_Ground.
 
 Pipeline (in order)
@@ -28,7 +28,7 @@ Pipeline (in order)
    -1 at the last two positions. Any -99 is an immediate violation.
    ``source=="unresolved"`` is also a violation.
 2. Locate the 245_0 depth_raw CSV and box_coord CSV for ``pallet_id``
-   under ``PALLET_W_DEPTH_FOLDER``.
+   under ``PALLET_DATA_ROOT``.
 3. ``corrected_depth = depth_raw - offset`` (shapes must match exactly,
    else hard error).
 4. For each detected box, compute the median corrected depth over the
@@ -173,9 +173,15 @@ def find_ceiling_files(
 
 # ---------- offset application ----------
 
-def load_offset_corrected_depth(depth_path: Path, offset_path: Path) -> np.ndarray:
-    """Return depth_raw - offset as a 2D numpy array. Hard-errors on
-    shape mismatch (per the design)."""
+def load_offset_corrected_depth(
+    depth_path: Path, offset_path: Path,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Load the raw depth grid and the offset-corrected version.
+    Returns ``(raw, corrected)`` 2D numpy arrays. Hard-errors on shape
+    mismatch (per the design). Both are returned so the downstream
+    consumer can show pre-offset and post-offset medians side-by-side
+    for debug.
+    """
     depth = pd.read_csv(depth_path, header=None, encoding="utf-8-sig").to_numpy(dtype=np.float64)
     offset = pd.read_csv(offset_path, header=None, encoding="utf-8-sig").to_numpy(dtype=np.float64)
     if depth.shape != offset.shape:
@@ -186,7 +192,7 @@ def load_offset_corrected_depth(depth_path: Path, offset_path: Path) -> np.ndarr
     # we don't lose those depth values. The downstream median over the
     # inset will absorb any residual noise.
     offset = np.nan_to_num(offset, nan=0.0)
-    return depth - offset
+    return depth, depth - offset
 
 
 # ---------- per-box depth ----------
@@ -299,10 +305,10 @@ def run_step3(
         raise ValueError("pallet_id is required (or must be in summary)")
 
     if root_dir is None:
-        root_dir = os.environ.get("PALLET_W_DEPTH_FOLDER", "").strip()
+        root_dir = os.environ.get("PALLET_DATA_ROOT", "").strip()
     if not root_dir:
         raise ValueError(
-            "root_dir not provided and PALLET_W_DEPTH_FOLDER not in env"
+            "root_dir not provided and PALLET_DATA_ROOT not in env"
         )
 
     # 1. Lexington rule check
@@ -321,24 +327,30 @@ def run_step3(
     if not offset_csv:
         raise ValueError("OFFSET_CSV not set in env")
 
-    # 3. Offset application
-    corrected = load_offset_corrected_depth(depth_path, Path(offset_csv))
+    # 3. Offset application -- keep raw too so callers can show both.
+    raw, corrected = load_offset_corrected_depth(depth_path, Path(offset_csv))
 
-    # 4. Per-box median depth
+    # 4. Per-box median depth, both pre- and post-offset over the same inset.
     boxes_df = pd.read_csv(box_path, encoding="utf-8-sig")
     per_box_records: List[Dict[str, Any]] = []
     skipped: List[int] = []
     for _, row in boxes_df.iterrows():
-        d = per_box_median_depth(
-            corrected,
-            int(row["x1"]), int(row["x2"]),
-            int(row["y1"]), int(row["y2"]),
-            inset_frac=inset_frac,
+        x1, x2 = int(row["x1"]), int(row["x2"])
+        y1, y2 = int(row["y1"]), int(row["y2"])
+        d_corrected = per_box_median_depth(
+            corrected, x1, x2, y1, y2, inset_frac=inset_frac,
         )
-        if d is None:
+        d_raw = per_box_median_depth(
+            raw, x1, x2, y1, y2, inset_frac=inset_frac,
+        )
+        if d_corrected is None:
             skipped.append(int(row["id"]))
             continue
-        per_box_records.append({"id": int(row["id"]), "median_depth": d})
+        per_box_records.append({
+            "id": int(row["id"]),
+            "median_depth_raw": d_raw,
+            "median_depth": d_corrected,
+        })
 
     if not per_box_records:
         return {
@@ -364,6 +376,7 @@ def run_step3(
     for rec, lbl in zip(per_box_records, labels):
         per_box_table.append({
             "box_id": rec["id"],
+            "avg_depth_raw": rec["median_depth_raw"],
             "avg_depth": rec["median_depth"],
             "height_above_ground": total_depth - rec["median_depth"],
             "cluster_group": int(lbl),
@@ -412,7 +425,10 @@ def print_step3(result: Dict[str, Any]) -> None:
     if result["skipped_box_ids"]:
         print(f"skipped_box_ids (too few valid pixels): {result['skipped_box_ids']}")
     print("per_box (sorted by cluster, then depth):")
-    print(f"  {'box_id':>6} {'avg_depth':>10} {'height':>8}  group_name")
+    print(f"  {'box_id':>6} {'depth_raw':>10} {'depth_off':>10} "
+          f"{'height':>8}  group_name")
     for r in result["per_box"]:
-        print(f"  {r['box_id']:>6} {r['avg_depth']:>10.4f} "
+        raw = r.get('avg_depth_raw')
+        raw_s = f"{raw:>10.4f}" if raw is not None else f"{'-':>10}"
+        print(f"  {r['box_id']:>6} {raw_s} {r['avg_depth']:>10.4f} "
               f"{r['height_above_ground']:>8.4f}  {r['group_name']}")
