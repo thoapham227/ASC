@@ -19,6 +19,7 @@ Inputs
 - ``.env`` provides OFFSET_CSV, PALLET_DATA_ROOT (default for
   root_dir), and total_Depth_from_camera_to_Ground.
 
+
 Pipeline (in order)
 -------------------
 1. ``verify_lexington_rules(summary)`` -- if any rule is violated,
@@ -36,6 +37,7 @@ Pipeline (in order)
    group of pixels, not a single point).
 5. Determine the expected number of depth clusters from the trailing
    sentinels in ``box_count_per_layer`` (k=1 / 2 / 3).
+
 6. 1-D k-means on the per-box median depths with that k. Sort clusters
    by depth ascending so cluster 1 = topmost (smallest depth).
 7. Build the per-box table (id, depth, cluster group, group name) and

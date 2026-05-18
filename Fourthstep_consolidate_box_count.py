@@ -35,7 +35,10 @@ Auto-invoked from ``run_pipeline`` after step 3.
 from __future__ import annotations
 
 from typing import Any, Dict, List
-
+# 6 layers :
+# [10,10,10,10,10,10]
+# [10,10,10,10,10,-1]
+# [10,10,10,10,-1,-1] =40 + 6*2
 
 def _conflict(
     pallet_id: str,
