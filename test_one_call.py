@@ -36,77 +36,81 @@ from box_count_consolidation_call import main
 # pipeline failures.
 
 #      ______________________________________________________________
-# #
-# PID_RE = re.compile(r"(\d{10})")
-# folder = Path(r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 2")
 #
-# # Map each pid to the set of "tags" (side code + file type) we found.
-# # Tags we care about for completeness: the 6 entries in REQUIRED below.
-# REQUIRED = {
-#     "152_0_box_coord",   # Side1 detections
-#     "152_90_box_coord",  # Side2 detections
-#     "122_0_box_coord",   # Side3 detections
-#     "122_90_box_coord",  # Side4 detections
-#     "245_0_box_coord",   # ceiling detections
-#     "245_0_depth_raw",   # ceiling depth grid
-# }
-# # Filenames look like img_<side_code>_<pid>_<suffix>.csv. We extract
-# # (side_code, suffix-without-extension) and check it's in REQUIRED.
-# TAG_RE = re.compile(
-#     r"img_(?P<side>122_0|122_90|152_0|152_90|245_0)_\d{10}_(?P<suffix>box_coord|depth_raw)\.csv$",
-#     re.IGNORECASE,
-# )
-#
-# pid_to_tags: dict[str, set[str]] = {}
-# for p in folder.rglob("*"):
-#     if not p.is_file():
-#         continue
-#     m_pid = PID_RE.search(p.name)
-#     m_tag = TAG_RE.search(p.name)
-#     if not m_pid or not m_tag:
-#         continue
-#     pid = m_pid.group(1)
-#     tag = f"{m_tag.group('side')}_{m_tag.group('suffix')}"
-#     pid_to_tags.setdefault(pid, set()).add(tag)
-#
-# complete = sorted([pid for pid, tags in pid_to_tags.items() if REQUIRED <= tags])
-# incomplete = sorted([pid for pid, tags in pid_to_tags.items() if not (REQUIRED <= tags)])
-#
-# print(f"Found {len(pid_to_tags)} pallet ids total")
-# print(f"  complete  (all 6 files): {len(complete)}")
-# print(f"  incomplete (missing files): {len(incomplete)}")
-# for pid in incomplete:
-#     missing = sorted(REQUIRED - pid_to_tags[pid])
-#     print(f"    {pid}: missing {missing}")
-# print()
-#
-# ok = err = violate = 0
-# for pid in complete:
-#     try:
-#         final, info = main(pid, root_dir=str(folder))
-#         if final == -999:
-#             violate += 1
-#         else:
-#             ok += 1
-#         print(f"  {pid}: {final}")
-#     except Exception as e:
-#         err += 1
-#         print(f"  {pid}: ERROR {e!r}")
-# print()
-# print(f"RESULT over {len(complete)} complete pallets: "
-#       f"{ok} resolved | {violate} -999 | {err} exceptions")
-#
-#
+PID_RE = re.compile(r"(\d{10})")
+folder = Path(r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 4")
+
+# Map each pid to the set of "tags" (side code + file type) we found.
+# Tags we care about for completeness: the 6 entries in REQUIRED below.
+REQUIRED = {
+    "152_0_box_coord",   # Side1 detections
+    "152_90_box_coord",  # Side2 detections
+    "122_0_box_coord",   # Side3 detections
+    "122_90_box_coord",  # Side4 detections
+    "245_0_box_coord",   # ceiling detections
+    "245_0_depth_raw",   # ceiling depth grid
+}
+# Filenames look like img_<side_code>_<pid>_<suffix>.csv. We extract
+# (side_code, suffix-without-extension) and check it's in REQUIRED.
+TAG_RE = re.compile(
+    r"img_(?P<side>122_0|122_90|152_0|152_90|245_0)_\d{10}_(?P<suffix>box_coord|depth_raw)\.csv$",
+    re.IGNORECASE,
+)
+
+pid_to_tags: dict[str, set[str]] = {}
+for p in folder.rglob("*"):
+    if not p.is_file():
+        continue
+    m_pid = PID_RE.search(p.name)
+    m_tag = TAG_RE.search(p.name)
+    if not m_pid or not m_tag:
+        continue
+    pid = m_pid.group(1)
+    tag = f"{m_tag.group('side')}_{m_tag.group('suffix')}"
+    pid_to_tags.setdefault(pid, set()).add(tag)
+
+complete = sorted([pid for pid, tags in pid_to_tags.items() if REQUIRED <= tags])
+incomplete = sorted([pid for pid, tags in pid_to_tags.items() if not (REQUIRED <= tags)])
+
+print(f"Found {len(pid_to_tags)} pallet ids total")
+print(f"  complete  (all 6 files): {len(complete)}")
+print(f"  incomplete (missing files): {len(incomplete)}")
+for pid in incomplete:
+    missing = sorted(REQUIRED - pid_to_tags[pid])
+    print(f"    {pid}: missing {missing}")
+print()
+
+ok = err = violate_999 = violate_111 = 0
+for pid in complete:
+    try:
+        final, info = main(pid, root_dir=str(folder))
+        if final == -999:
+            violate_999 += 1
+        elif final == -111:
+            violate_111 +=1
+        else:
+            ok += 1
+        print(f"  {pid}: {final}")
+        print (f" {info}")
+    except Exception as e:
+        err += 1
+        print(f"  {pid}: ERROR {e!r}")
+print()
+print(f"RESULT over {len(complete)} complete pallets: "
+      f"{ok} resolved | {violate_999} -999 || {violate_111} -111  {err} exceptions")
+
+
 
   #      ______________________________________________________________
 # #TEST ONE PALLET ID
-final, info = main("1778162250", root_dir=r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 2")
-
-
-# # Process one pallet
-print("got", final)
+# final, info = main("1778162250", root_dir=r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 2")
 #
-# # ---- PRIN MORE INFOR: Step 3 depth clustering ----
+#
+# # # Process one pallet
+# print("got", final)
+#
+# # ---- PRIN MORE INFOR:
+# Step 3 depth clustering ----
 # if info["depth_violate"]:
 #     print(f"step3 VIOLATE: {info['depth_reason']}")
 # else:

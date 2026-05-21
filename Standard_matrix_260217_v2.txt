@@ -44,7 +44,7 @@ STANDARD = {
     "max_number_of_layer": 8,
     "type_name": "5*3as15box_rotated2layers",
   },
-    "Type2": {
+    "Type2.1": {
     "Front": [
       ["w", "w", "w", "w"],
       ["w", "w", "w", "w"],
@@ -83,7 +83,49 @@ STANDARD = {
     ],
   "capacity_boxes_by_layer_from_bottom": [10, 10, 10, 10, 10, 10, 10],
     "max_number_of_layer": 7,
-    "type_name": "10box_2space_rotate",
+    "type_name": "10box_2space_rotate_v1",
+  },
+
+  "Type2.2": {
+    "Front": [
+      ["w", "w", "w", "w"],
+      ["w", "w", "w", "w"],
+      ["w", "w", "w", "w"],
+      ["l", "l"],
+      ["w", "w", "w", "w"],
+      ["w", "w", "w", "w"],
+      ["l", "l"],
+    ],
+    "Left": [
+      ["l", "w", "l"],
+      ["w", "l", "l"],
+      ["l", "w", "l"],
+      ["l", "l", "w"],
+      ["w", "l", "l"],
+      ["l", "w", "l"],
+      ["l", "l", "w"],
+    ],
+    "Back": [
+      ["w", "w", "w", "w"],
+      ["l", "l"],
+      ["w", "w", "w", "w"],
+      ["w", "w", "w", "w"],
+      ["l", "l"],
+      ["w", "w", "w", "w"],
+      ["w", "w", "w", "w"],
+    ],
+    "Right": [
+      ["l", "w", "l"],
+      ["l", "l", "w"],
+      ["l", "w", "l"],
+      ["w", "l", "l"],
+      ["l", "l", "w"],
+      ["l", "w", "l"],
+      ["w", "l", "l"],
+    ],
+    "capacity_boxes_by_layer_from_bottom": [10, 10, 10, 10, 10, 10, 10],
+    "max_number_of_layer": 7,
+    "type_name": "10box_2space_rotate_v2",
   },
 
   "Type3": {

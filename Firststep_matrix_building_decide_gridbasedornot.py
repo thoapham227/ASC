@@ -112,6 +112,14 @@ def load_detections(path: str) -> pd.DataFrame:
             df[c] = pd.to_numeric(df[c], errors="coerce")
 
     df = df.dropna(subset=["x1", "x2", "y1", "y2"]).copy()
+
+    # YOLO's "no detection" placeholder row has x1=x2=y1=y2=0 -- not a
+    # NaN, so dropna doesn't catch it. Drop any row whose bbox has zero
+    # (or negative) width or height; those can't be real boxes and would
+    # otherwise make a side look populated when it isn't, defeating the
+    # UKN gate.
+    df = df[(df["x2"] > df["x1"]) & (df["y2"] > df["y1"])].copy()
+
     if "id" not in df.columns:
         df["id"] = np.arange(len(df))
     return df
@@ -347,7 +355,7 @@ def score_layers(
 
 def detect_middle_front_back(
     df: pd.DataFrame,
-    min_per_col: int = 3,
+    min_per_col: int = 1,
     area_ratio_thresh: float = 1.18,
     w_ratio_thresh: float = 1.10,
     h_ratio_thresh: float = 1.05,
@@ -367,8 +375,12 @@ def detect_middle_front_back(
     fix is the same in both cases: use column-based matrix build. So we
     fire the flag for either direction and let downstream code handle
     both identically.
+
+    Minimum 4 boxes per side: a 3-bottom + 1-partial-top layout is the
+    smallest physically valid middle-front-back signal. Below that
+    there's no 3-column structure to detect.
     """
-    if len(df) < 9:
+    if len(df) < 4:
         return False, {"reason": "too_few_boxes"}
 
     cx = df["cx"].to_numpy(dtype=float)
@@ -597,7 +609,7 @@ class Params:
 
     # middle-front-or-back detector (3-column with perspective offset,
     # either direction)
-    middle_front_back_min_per_col: int = 3
+    middle_front_back_min_per_col: int = 1
     middle_front_back_area_ratio: float = 1.18
     middle_front_back_w_ratio: float = 1.10
     middle_front_back_h_ratio: float = 1.05
@@ -628,6 +640,28 @@ def analyze_pallet(
     params: Params = Params(),
 ) -> Dict[str, Any]:
     df = load_detections(detections_path)
+
+    # Empty df (no real detections — every row was a zero-bbox placeholder
+    # or NaN). Skip the stats pipeline entirely; downstream the UKN gate
+    # in build_pallet_side_matrices catches sides with empty matrices.
+    # This also silences "Mean of empty slice" RuntimeWarnings that
+    # np.median / np.max would emit on the empty arrays below.
+    if len(df) == 0:
+        return {
+            "num_layers": 0,
+            "matrix_ids": [],
+            "matrix_types": [],
+            "method_used": "empty_detections",
+            "middle_front_back": False,
+            "width_mode": "single",
+            "debug": {
+                "middle_front_back_debug": {"reason": "empty_detections"},
+                "layer_debug": {},
+                "width_debug": {"reason": "empty_detections"},
+                "params": params.__dict__,
+            },
+        }
+
     df["w"] = df["x2"] - df["x1"]
     df["h"] = df["y2"] - df["y1"]
     df["cx"] = (df["x1"] + df["x2"]) / 2.0
@@ -886,56 +920,122 @@ def _pair_detection_with_image(detection_path: str, image_paths: List[str]) -> O
 # Grid-based decision (operates on NORMAL sides only — caller filters)
 # --------------------------------------------------------------------
 
-_TOP_LAYERS_INCOMPLETE_ALLOWANCE = 2  # top N layers may be incomplete; excluded from row-width consistency check
+# Adaptive top-skip: top layers are often partial and shouldn't be held to
+# the same per-layer uniformity standard as the rest of the stack.
+#   layers >= 3 -> skip top 2 (canonical Lexington partial zone)
+#   layers == 2 -> skip top 1
+#   layers <= 1 -> skip 0 (nothing to skip; the whole side is the bottom)
+def _adaptive_top_skip(n_layers: int) -> int:
+    if n_layers >= 3:
+        return 2
+    if n_layers == 2:
+        return 1
+    return 0
 
 
-def _row_widths_consistent(mat: List[List[Any]], top_skip: int = _TOP_LAYERS_INCOMPLETE_ALLOWANCE) -> Tuple[bool, Optional[List[int]]]:
+# Tolerance (in box count) for opposite-side pair agreement. ±1 forgives
+# YOLO missing or double-detecting a single box on one of two paired sides.
+_PAIR_LEN_TOL = 1
+_PAIR_NROWS_TOL = 1
+
+
+def _per_side_consistent(mat: List[List[Any]]) -> Tuple[bool, bool, List[int]]:
+    """Rule A per side: in the non-exception (stable) rows, every row has
+    the same box count.
+
+    Returns ``(has_evidence, consistent, stable_lens)``:
+      - has_evidence: True iff there is at least one stable (non-exception)
+        row to inspect. A side with no evidence neither passes nor fails;
+        it just doesn't vote.
+      - consistent: max(stable_lens) == min(stable_lens). Undefined (True)
+        when has_evidence is False.
+      - stable_lens: box counts of the stable rows (bottom-aligned).
     """
-    Check that row widths in the 'stable' portion of a side matrix are equal.
-    The 'stable' portion is everything except the top `top_skip` layers
-    (rows are bottom->top, so we drop the last `top_skip`).
-    Returns (consistent, stable_row_lens). stable_row_lens is None if the side
-    is too short to have any stable rows (then we treat as 'no evidence' = True).
-    """
-    if not mat:
-        return True, None
     n = len(mat)
-    if n <= top_skip:
-        return True, None  # entirely within incomplete-top zone; no stable info
-    stable = mat[: n - top_skip]
+    if n == 0:
+        return False, True, []
+    skip = _adaptive_top_skip(n)
+    stable = mat[skip:]  # matrices are top->bottom, so skip drops top rows
+    if not stable:
+        return False, True, []
     lens = [len(r) if isinstance(r, list) else 0 for r in stable]
-    return (max(lens) - min(lens) == 0), lens
+    return True, (max(lens) - min(lens) == 0), lens
+
+
+def _pair_agrees(matA: List[List[Any]], matB: List[List[Any]]) -> Tuple[bool, Dict[str, Any]]:
+    """Rule B per pair: the two opposite sides agree per-layer in box count
+    within ±1, in the bottom-aligned stable portion.
+
+    A pair only agrees when:
+      - both sides exist (non-empty matrix)
+      - |n_rows_A - n_rows_B| <= _PAIR_NROWS_TOL
+      - for every layer in the bottom-aligned stable block (skip the top
+        of the shorter side per ``_adaptive_top_skip``), per-row box
+        counts differ by at most ``_PAIR_LEN_TOL``.
+
+    A pair with no stable rows (both sides too short) passes vacuously -
+    no evidence to reject on.
+    """
+    info: Dict[str, Any] = {"nA": len(matA), "nB": len(matB)}
+    if not matA or not matB:
+        info["reason"] = "one_or_both_sides_missing"
+        return False, info
+    if abs(len(matA) - len(matB)) > _PAIR_NROWS_TOL:
+        info["reason"] = f"row_count_mismatch_>{_PAIR_NROWS_TOL}"
+        return False, info
+
+    common = min(len(matA), len(matB))
+    skip = _adaptive_top_skip(common)
+    stable_n = common - skip
+    if stable_n <= 0:
+        info["reason"] = "no_stable_rows_to_compare"
+        return True, info  # vacuously pass
+
+    # Bottom-aligned: take the last stable_n rows from each side.
+    a_block = matA[-stable_n:]
+    b_block = matB[-stable_n:]
+    diffs = [abs(len(ra) - len(rb)) for ra, rb in zip(a_block, b_block)]
+    info["per_row_diffs"] = diffs
+    if any(d > _PAIR_LEN_TOL for d in diffs):
+        info["reason"] = f"per_row_box_count_diff_>{_PAIR_LEN_TOL}"
+        return False, info
+    return True, info
 
 
 def decide_grid_based(matrices_by_side: Dict[str, List[List[Any]]]) -> Dict[str, Any]:
-    """
-    Pure grid-based check, no middle-front-back handling.
-    Caller MUST exclude middle-front-back sides before calling, OR short-
-    circuit gridbased=1 when any side is middle-front-back (per domain rule).
+    """Pure grid-based check, no middle-front-back handling.
+    Caller MUST short-circuit gridbased=1 when any side is middle-front-
+    back (per domain rule) before calling this.
 
-    Rules:
-      1. At least one side has >=3 columns (max row length >=3).
-      2. At least 2 sides have >=3 layers (rows).
-      3. Layer count dispersion across sides is small (median absolute deviation <=1.5)
-         AND median layer count >=2.
-      4. Opposite-side pairs (Side1<->Side3, Side2<->Side4) are similar in shape:
-         |row_diff|<=1 and |med_col_diff|<=1 for at least half of pairs.
-      5. Per-side row-width consistency in the stable portion (all rows except
-         the top 2, which may be incomplete). At least 2 sides must pass.
-         Sides with <=2 rows are skipped (no stable info).
-    Decision: gridbased = rule4 AND rule5 AND (rule1 OR rule2 OR rule3).
+    Two rules, both required:
+
+      A. **Per-side internal consistency.** For each stack-view side, the
+         non-exception rows (after adaptive top-skip) must all have the
+         same box count. Sides with no stable rows (too short) abstain.
+         Rule A passes iff no side with evidence is inconsistent.
+
+      B. **Opposite-side pair agreement.** For Side1<->Side3 and
+         Side2<->Side4: row counts within ±1, and per-row box counts
+         within ±1 in the bottom-aligned stable block. Rule B passes
+         iff at least half of the evaluable pairs agree.
+
+    No minimum-size gate (1x1 stacks are valid grids). The detector also
+    no longer requires "≥3 columns" or "≥3 rows" - small grids count.
+
+    Decision: gridbased = ruleA AND ruleB.
     """
-    def stats(side: str):
+    def stats(side: str) -> Dict[str, Any]:
         mat = matrices_by_side.get(side) or []
         row_lens = [len(r) if isinstance(r, list) else 0 for r in mat]
-        consistent, stable_lens = _row_widths_consistent(mat)
+        has_ev, consistent, stable_lens = _per_side_consistent(mat)
         return {
             "n_rows": len(mat),
             "row_lens": row_lens,
             "max_cols": max(row_lens) if row_lens else 0,
             "med_cols": int(np.median(row_lens)) if row_lens else 0,
-            "stable_row_lens": stable_lens,
-            "row_widths_consistent": bool(consistent),
+            "stable_row_lens": stable_lens if has_ev else None,
+            "has_evidence": bool(has_ev),
+            "side_consistent": bool(consistent),
         }
 
     sides = list(matrices_by_side.keys())
@@ -944,61 +1044,70 @@ def decide_grid_based(matrices_by_side: Dict[str, List[List[Any]]]) -> Dict[str,
 
     stats_all = {s: stats(s) for s in sides}
 
-    rule1 = any(v["max_cols"] >= 3 for v in stats_all.values())
-    rule2 = sum(1 for v in stats_all.values() if v["n_rows"] >= 3) >= 2
+    # Rule A: every side that has evidence must be internally consistent.
+    sides_with_evidence = [s for s, v in stats_all.items() if v["has_evidence"]]
+    sides_inconsistent = [s for s in sides_with_evidence if not stats_all[s]["side_consistent"]]
+    rule_a = len(sides_inconsistent) == 0
 
-    nrows = [v["n_rows"] for v in stats_all.values()]
-    med = float(np.median(nrows))
-    disp = float(np.median([abs(x - med) for x in nrows]))
-    rule3 = (disp <= 1.5) and (med >= 2)
-
-    failed_pairs: List[str] = []
-    similar = total = 0
+    # Rule B: at least half of evaluable opposite pairs agree.
+    pair_results: List[Dict[str, Any]] = []
     for a, b in [("Side1", "Side3"), ("Side2", "Side4")]:
-        if a not in stats_all or b not in stats_all:
-            continue
-        sa, sb = stats_all[a], stats_all[b]
-        total += 1
-        if abs(sa["n_rows"] - sb["n_rows"]) <= 1 and abs(sa["med_cols"] - sb["med_cols"]) <= 1:
-            similar += 1
-        else:
-            failed_pairs.append(
-                f"{a} vs {b}: n_rows {sa['n_rows']} vs {sb['n_rows']}, "
-                f"med_cols {sa['med_cols']} vs {sb['med_cols']}"
-            )
-    pair_ratio = (similar / total) if total else 0.0
-    rule4 = pair_ratio >= 0.5
+        matA = matrices_by_side.get(a) or []
+        matB = matrices_by_side.get(b) or []
+        if not matA or not matB:
+            continue  # pair not evaluable
+        agrees, info = _pair_agrees(matA, matB)
+        pair_results.append({"pair": f"{a}<->{b}", "agrees": bool(agrees), **info})
 
-    # Rule 5: per-side row-width consistency in the stable portion.
-    # Only count sides that actually have stable info.
-    sides_with_stable = [s for s, v in stats_all.items() if v["stable_row_lens"] is not None]
-    sides_consistent = [s for s in sides_with_stable if stats_all[s]["row_widths_consistent"]]
-    failed_consistency_sides = [s for s in sides_with_stable if not stats_all[s]["row_widths_consistent"]]
-    rule5 = len(sides_consistent) >= 2
+    # UKN path: no opposite pair could even be evaluated (neither
+    # Side1<->Side3 nor Side2<->Side4 have both sides detected). Without
+    # any cross-check we can't tell if the visible sides are reliable, so
+    # the pallet is "unknown" -- distinct from non-grid. gridbased stays
+    # 0 so existing downstream code treats it as non-grid until the
+    # pipeline learns to handle UKN explicitly.
+    if not pair_results:
+        # Defensive: caller's UKN gate (build_pallet_side_matrices) should
+        # already catch any pallet missing a stack-view side, so this path
+        # is mostly unreachable. Kept for safety in case decide_grid_based
+        # is invoked directly with degenerate input.
+        return {
+            "gridbased": -1,
+            "status": "ukn",
+            "reason": "ukn_no_evaluable_opposite_pairs",
+            "rule_a_per_side_consistency": bool(rule_a),
+            "rule_b_pair_agreement": False,
+            "rule_b_pair_agreement_ratio": 0.0,
+            "sides_inconsistent": sides_inconsistent,
+            "pair_results": [],
+            "side_stats": stats_all,
+        }
 
-    gridbased = int(rule4 and rule5 and (rule1 or rule2 or rule3))
+    agreeing = sum(1 for p in pair_results if p["agrees"])
+    pair_ratio = agreeing / len(pair_results)
+    rule_b = pair_ratio >= 0.5
+
+    gridbased = int(rule_a and rule_b)
     if gridbased:
         reason = "ok"
+        status = "grid"
     else:
         failed = []
-        if not rule4:
-            failed.append("rule4_pairwise_similarity_failed")
-        if not rule5:
-            failed.append("rule5_row_widths_inconsistent")
-        if not (rule1 or rule2 or rule3):
-            failed.append("no_supporting_rule1_2_3")
-        reason = " & ".join(failed) if failed else "undetermined"
+        if not rule_a:
+            failed.append(f"rule_a_per_side_consistency_failed: {sides_inconsistent}")
+        if not rule_b:
+            failed.append(f"rule_b_pair_agreement_failed: {pair_ratio:.2f} ratio")
+        reason = " & ".join(failed)
+        status = "nongrid"
 
     return {
         "gridbased": gridbased,
+        "status": status,
         "reason": reason,
-        "rule1_any_side_many_columns": bool(rule1),
-        "rule2_multiple_sides_have_3plus_rows": bool(rule2),
-        "rule3_rowcount_dispersion_small": bool(rule3),
-        "rule4_pairwise_similarity_ratio": float(pair_ratio),
-        "rule5_row_widths_consistent_sides": sides_consistent,
-        "failed_pairs": failed_pairs,
-        "failed_consistency_sides": failed_consistency_sides,
+        "rule_a_per_side_consistency": bool(rule_a),
+        "rule_b_pair_agreement": bool(rule_b),
+        "rule_b_pair_agreement_ratio": float(pair_ratio),
+        "sides_inconsistent": sides_inconsistent,
+        "pair_results": pair_results,
         "side_stats": stats_all,
     }
 
@@ -1055,12 +1164,78 @@ def build_pallet_side_matrices(
         s for s in sides_found if debug_by_side[s]["middle_front_back"]
     ]
 
-    # Domain rule: middle_front_back implies grid-based.
-    if sides_middle_front_back:
+    # UKN gate: every stack-view side (Side1-4) must contribute at least
+    # one detected box. If any of the four is missing from sides_found OR
+    # has an empty matrix (CSV present but no boxes after analysis), we
+    # don't have enough information to decide grid vs non-grid -- mark
+    # the pallet UKN and skip all downstream rule evaluation. gridbased
+    # stays 0 so existing consumers treat it as not-grid until the
+    # pipeline learns to handle UKN explicitly.
+    stack_sides_present = [s for s in sides_found if s in _STACK_VIEW_SIDES]
+    stack_sides_with_boxes = [
+        s for s in stack_sides_present if len(matrices_ordered.get(s) or []) > 0
+    ]
+    missing_or_empty_stack_sides = [
+        s for s in _STACK_VIEW_ORDER if s not in stack_sides_with_boxes
+    ]
+    side_width_modes = {
+        s: debug_by_side[s]["width_mode"] for s in stack_sides_present
+    }
+
+    if missing_or_empty_stack_sides:
+        # UKN sentinel: gridbased == -1 distinguishes "unknown / insufficient
+        # evidence" from gridbased=0 (non-grid). Downstream callers that
+        # special-case UKN read this; legacy callers that only check
+        # `gridbased == 1` (the grid branch) still behave correctly.
+        grid_info = {
+            "gridbased": -1,
+            "status": "ukn",
+            "reason": f"ukn_missing_stack_sides: {missing_or_empty_stack_sides}",
+            "sides_middle_front_back": sides_middle_front_back,
+            "side_width_modes": side_width_modes,
+            "missing_or_empty_stack_sides": missing_or_empty_stack_sides,
+        }
+        return {
+            "pallet_id": pallet_id_str,
+            "root_dir": root_dir,
+            "params": asdict(params),
+            "sides_found": sides_found,
+            "matrices_by_side": matrices_ordered,
+            "matrix_ids_by_side": matrix_ids_ordered,
+            "side_codes_found": side_codes_found,
+            "middle_front_back_pallet": bool(sides_middle_front_back),
+            "sides_middle_front_back": sides_middle_front_back,
+            "grid_info": grid_info,
+            "debug_by_side": debug_by_side,
+            "num_detection_files_found": len(det_paths),
+            "num_image_files_found": len(img_paths),
+        }
+
+    # Negative check: with all 4 stack-view sides detected, if every one
+    # split widths into w+l clusters (no 's' anywhere), the boxes really
+    # are heterogeneous regardless of perspective. Reject grid even before
+    # the MFB short-circuit. A single 's' on any side is enough to keep
+    # the pallet grid-eligible -- angle noise can spuriously split a
+    # uniform side into w/l on a single camera, but not on all four
+    # simultaneously.
+    all_sides_two_type = all(m == "two_type" for m in side_width_modes.values())
+
+    if all_sides_two_type:
+        grid_info = {
+            "gridbased": 0,
+            "status": "nongrid",
+            "reason": "negative_check_all_4_stack_sides_two_type_width",
+            "sides_middle_front_back": sides_middle_front_back,
+            "side_width_modes": side_width_modes,
+        }
+    elif sides_middle_front_back:
+        # Domain rule: middle_front_back implies grid-based.
         grid_info = {
             "gridbased": 1,
+            "status": "grid",
             "reason": "middle_front_back_implies_grid",
             "sides_middle_front_back": sides_middle_front_back,
+            "side_width_modes": side_width_modes,
         }
     else:
         # Grid-based decision uses ONLY stack-view sides (Side1-4).
@@ -1068,11 +1243,12 @@ def build_pallet_side_matrices(
         # full result dict, but their rows/cols don't represent stack
         # structure and would corrupt the layer-based rules.
         stack_matrices = {
-            s: matrices_ordered[s] for s in sides_found if s in _STACK_VIEW_SIDES
+            s: matrices_ordered[s] for s in stack_sides_present
         }
         grid_info = decide_grid_based(stack_matrices)
         grid_info["sides_middle_front_back"] = []
         grid_info["sides_evaluated_for_grid"] = list(stack_matrices.keys())
+        grid_info["side_width_modes"] = side_width_modes
 
     # For grid-based pallets, also compute the per-layer box count
     # against the pallet's own bottom layer.

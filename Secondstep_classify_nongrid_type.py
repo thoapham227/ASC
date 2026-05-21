@@ -754,22 +754,22 @@ def run_pipeline(
     for side, mat in (firststep_out.get("matrices_by_side") or {}).items():
         print(f"  {side}: {mat}")
 
-    # Incomplete-data gate. All four stack-view sides (Side1..Side4) are
-    # load-bearing inputs -- grid rules can't fire confidently without
-    # them, and step 2's test 2 (4/4 shape) can't pass either. Short-
-    # circuit here with a clear reason so the failure isn't blamed on
-    # the classifier later.
-    missing_sides = [s for s in CURRENT_ORDER if s not in sides_found]
-    if missing_sides:
-        reason = f"incomplete data: missing {missing_sides}"
+    # UKN gate. Firststep is the single source of truth for "insufficient
+    # information" -- it sets gridbased == -1 when any of Side1..Side4 is
+    # missing or empty (see build_pallet_side_matrices' UKN block). Steps
+    # 2/3/4 can't run without all four stack-view sides, so we bail here
+    # with the -111 UKN sentinel (distinct from -999 which signals a
+    # Lexington/consolidation conflict).
+    if gridbased == -1:
+        reason = grid_info.get("reason") or "ukn: insufficient stack-view data"
         print(f"\n[gate] {reason} -- skipping steps 2/3/4.")
         summary = {
             "pallet_id": str(pallet_id),
-            "gridbased": gridbased,
+            "gridbased": -1,
             "box_count_per_layer": [],
             "per_layer_capacity": 0,
             "n_layers": 0,
-            "source": "incomplete_data",
+            "source": "ukn",
             "matched_type": None,
             "rotation": None,
             "mapping": None,
@@ -780,14 +780,14 @@ def run_pipeline(
             "pallet_id": str(pallet_id),
             "violate": True,
             "reason": reason,
-            "total_box_count": -999,
+            "total_box_count": -111,
         }
         step4 = {
             "pallet_id": str(pallet_id),
-            "total_box_count": -999,
+            "total_box_count": -111,
             "violate": True,
             "reason": reason,
-            "source": "incomplete_data",
+            "source": "ukn",
         }
         return {
             "firststep": firststep_out,
