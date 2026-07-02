@@ -610,15 +610,117 @@ class Params:
     # physical for two distinct columns.
     middle_front_back_cluster_gap_min_frac: float = 0.5
 
+    # background-pallet removal (stack-view sides only): a pallet standing
+    # behind this one shows dramatically shorter boxes, leaving a large
+    # multiplicative jump in the sorted box heights. Split at the biggest
+    # jump and keep the taller group only when the jump is at least this
+    # ratio. Within-pallet height varies only by perspective (<=~1.3x incl.
+    # top-thinning), well under this bar; distant pallets are >=1.6x.
+    background_height_ratio: float = 1.5
+
+    # background-pallet removal by cx aisle (stack sides, after the height
+    # filter). Catches a pallet standing off to one side, whose boxes the
+    # height filter misses (they aren't shorter). A separate pallet sits
+    # beyond an empty aisle -- an x-strip covered by NO box. We measure
+    # empty space between box EDGES (not centre spacing) so mixing w/l
+    # facings can't fool it: within a pallet, adjacent columns' boxes touch
+    # or overlap in x regardless of orientation, leaving no strip.
+    #   background_cx_empty_frac      -- aisle must be >= this * median box
+    #     width to count (1.0 = "a whole box could fit in the empty gap").
+    #     Raise it to be stricter (remove fewer); lower to be more
+    #     aggressive.
+    #   background_cx_minority_max_frac -- only the smaller side of the
+    #     aisle is dropped, and only if it's <= this fraction of all boxes,
+    #     so a roughly-even split (e.g. two real pallets) is never cut.
+    background_cx_empty_frac: float = 1.0
+    background_cx_minority_max_frac: float = 0.34
+
 
 # --------------------------------------------------------------------
 # Per-side analysis
 # --------------------------------------------------------------------
 
+def _drop_background_boxes(df: pd.DataFrame, ratio_thresh: float) -> Tuple[pd.DataFrame, List[int]]:
+    """Remove detections belonging to a pallet standing behind this one.
+
+    A distant pallet's boxes appear much shorter, so the sorted box
+    heights show one big multiplicative jump between the near (real) boxes
+    and the far ones. Split at that jump and keep the taller group.
+
+    Only valid on stack-view sides: there box height is the true vertical
+    box height (orientation-invariant, since every box stands the same
+    height regardless of its w/l facing). On top-view (ceiling) images box
+    height flips with box orientation and this would false-trigger.
+
+    Returns ``(kept_df, dropped_ids)``.
+    """
+    if len(df) < 2:
+        return df, []
+    h = df["h"].to_numpy(dtype=float)
+    hs = np.sort(h)
+    ratios = hs[1:] / np.maximum(hs[:-1], 1e-9)
+    i = int(np.argmax(ratios))
+    if float(ratios[i]) < ratio_thresh:
+        return df, []
+    cut = 0.5 * (hs[i] + hs[i + 1])
+    keep = df["h"] >= cut
+    dropped_ids = df.loc[~keep, "id"].astype(int).tolist()
+    return df[keep].copy(), dropped_ids
+
+
+def _drop_edge_background_by_cx(
+    df: pd.DataFrame, empty_frac: float, minority_max_frac: float,
+) -> Tuple[pd.DataFrame, List[int]]:
+    """Remove a pallet standing off to one side (catches "near-background"
+    boxes the height filter misses because they aren't shorter).
+
+    A side-offset pallet sits beyond an empty **aisle** -- a vertical strip
+    of the image covered by NO box. We look for the widest such strip. This
+    measures empty space between box *edges*, not centre spacing, so mixed
+    w/l facings can't create a false aisle: within a pallet, adjacent
+    columns' boxes touch or overlap in x whatever their orientation.
+
+    Only the smaller side of the aisle is dropped, and only when the aisle
+    is at least ``empty_frac * median_box_width`` wide and that side is a
+    clear minority -- biased toward keeping background over cutting a real
+    box. Returns ``(kept_df, dropped_ids)``.
+    """
+    n = len(df)
+    if n < 4:
+        return df, []
+    median_w = float((df["x2"] - df["x1"]).median())
+    b = df[["x1", "x2"]].to_numpy(dtype=float)
+    b = b[np.argsort(b[:, 0])]  # sort by left edge
+
+    # Sweep left→right tracking the running max right-edge; a gap opens
+    # wherever the next box starts beyond everything seen so far.
+    run = b[0, 1]
+    best_gap, gap_start, gap_end = 0.0, None, None
+    for k in range(1, len(b)):
+        if b[k, 0] > run:
+            g = b[k, 0] - run
+            if g > best_gap:
+                best_gap, gap_start, gap_end = g, run, b[k, 0]
+        run = max(run, b[k, 1])
+
+    if best_gap < empty_frac * median_w:
+        return df, []
+
+    left = df[df["x2"] <= gap_start]   # boxes entirely left of the aisle
+    right = df[df["x1"] >= gap_end]    # boxes entirely right of the aisle
+    minority = left if len(left) <= len(right) else right
+    if len(minority) / n > minority_max_frac:
+        return df, []  # not a clear edge minority -- don't cut
+    dropped_ids = minority["id"].astype(int).tolist()
+    return df.drop(minority.index).copy(), dropped_ids
+
+
 def analyze_pallet(
     detections_path: str,
     image_path: Optional[str] = None,
     params: Params = Params(),
+    drop_background: bool = False,
+    force_middle_front_back: bool = False,
 ) -> Dict[str, Any]:
     df = load_detections(detections_path)
 
@@ -647,6 +749,17 @@ def analyze_pallet(
     df["cx"] = (df["x1"] + df["x2"]) / 2.0
     df["cy"] = (df["y1"] + df["y2"]) / 2.0
 
+    # Drop boxes from other pallets (stack sides only): first a pallet
+    # behind this one (shorter boxes -> height gap), then a pallet off to
+    # one side (empty cx aisle).
+    background_dropped: List[int] = []
+    if drop_background:
+        df, dropped_h = _drop_background_boxes(df, params.background_height_ratio)
+        df, dropped_cx = _drop_edge_background_by_cx(
+            df, params.background_cx_empty_frac, params.background_cx_minority_max_frac,
+        )
+        background_dropped = dropped_h + dropped_cx
+
     # Width typing first (used by both matrix builders)
     type_labels, width_info = label_width_types(
         df,
@@ -666,6 +779,17 @@ def analyze_pallet(
         cluster_gap_min_frac=params.middle_front_back_cluster_gap_min_frac,
         spread_mode=params.spread_mode,
     )
+
+    # Cross-side inference: if a paired opposite side fired MFB, this side
+    # views the same middle-column depth offset and should use the column
+    # build too. The offset can look much milder from the opposite camera
+    # and fall under the outlier vote, so honor MFB here -- but only when
+    # this side is structurally eligible (reached the vote stage: three
+    # balanced columns with a real gap). mf_dbg carries a "direction" key
+    # only when those structural guards passed.
+    if force_middle_front_back and not middle_front_back and "direction" in mf_dbg:
+        middle_front_back = True
+        mf_dbg = {**mf_dbg, "forced_by_cross_side": True}
 
     # Build the right matrix for this side
     if middle_front_back:
@@ -710,6 +834,7 @@ def analyze_pallet(
             "middle_front_back_debug": mf_dbg,
             "layer_debug": layer_dbg,
             "width_debug": width_info.get("width_debug"),
+            "background_dropped": background_dropped,
         },
     }
 
@@ -1105,7 +1230,13 @@ def build_pallet_side_matrices(
             continue
 
         img = _pair_detection_with_image(det, img_paths)
-        res = analyze_pallet(det, image_path=img, params=params)
+        # Background-pallet removal only on stack-view sides; on top-view
+        # (ceiling) sides box height flips with orientation and would
+        # false-trigger.
+        res = analyze_pallet(
+            det, image_path=img, params=params,
+            drop_background=(side_name in _STACK_VIEW_SIDES),
+        )
 
         matrices[side_name] = res["matrix_types"]
         matrix_ids_by_side[side_name] = res["matrix_ids"]
@@ -1120,6 +1251,41 @@ def build_pallet_side_matrices(
             "width_mode": res["width_mode"],
             "debug": res["debug"],
         }
+
+    # Cross-side MFB inference. Side1<->Side3 and Side2<->Side4 are
+    # opposite views of the same physical structure. If one side of a pair
+    # fired MFB but its partner didn't (the depth offset can look much
+    # milder from the opposite camera and miss the outlier vote), re-run
+    # the partner forcing MFB so both use the column build. The force only
+    # takes effect if the partner is structurally eligible (three balanced
+    # columns) -- otherwise analyze_pallet leaves it as a layer side.
+    for a, b in (("Side1", "Side3"), ("Side2", "Side4")):
+        for x, y in ((a, b), (b, a)):
+            if x not in debug_by_side or y not in debug_by_side:
+                continue
+            if not debug_by_side[y]["middle_front_back"]:
+                continue
+            if debug_by_side[x]["middle_front_back"]:
+                continue
+            dx = debug_by_side[x]
+            res_x = analyze_pallet(
+                dx["detections_path"], image_path=dx["image_path"], params=params,
+                drop_background=(x in _STACK_VIEW_SIDES),
+                force_middle_front_back=True,
+            )
+            if res_x["middle_front_back"]:
+                matrices[x] = res_x["matrix_types"]
+                matrix_ids_by_side[x] = res_x["matrix_ids"]
+                debug_by_side[x] = {
+                    "detections_path": dx["detections_path"],
+                    "image_path": dx["image_path"],
+                    "side_code": dx["side_code"],
+                    "num_layers": res_x["num_layers"],
+                    "method_used": res_x["method_used"],
+                    "middle_front_back": res_x["middle_front_back"],
+                    "width_mode": res_x["width_mode"],
+                    "debug": res_x["debug"],
+                }
 
     sides_found = [s for s in _ORDERED_SIDES if s in matrices]
     matrices_ordered = {s: matrices[s] for s in sides_found}

@@ -60,8 +60,6 @@ survives only as a fallback for degenerate sides (see §5).
   placeholder rows** (`x2<=x1` or `y2<=y1`; YOLO emits all-zeros when a
   side has no detections — without this the UKN gate wouldn't trip),
   synthesizes `id` if missing.
-- `get_image_height(image_path, df)` — PIL image height, else
-  `y2.max()`.
 
 ## 3. 1-D k-means — `kmeans_1d_k(x, k, ...)`
 Hand-rolled (no sklearn) k-means on a 1-D array with percentile-seeded
@@ -105,21 +103,42 @@ right-column box) up into the layer above. The valley sits between the
 largest within-layer gap and the smallest between-layer gap, so normal
 within-layer tilt no longer causes a false merge.
 
-### `layers_from_labels`, `score_layers`
-Turn labels into `list[list[int]]` sorted top→bottom by median `cy`.
-`score_layers` ranks a layering by `between_median/(within_median+ε)`,
-penalizing over-merged layers.
+### `layers_from_labels`
+Turns cluster labels into `list[list[int]]` (one list of box indices per
+layer), sorted top→bottom by median `cy`.
 
 ## 6. Middle-front-back — `detect_middle_front_back(df, ...)`
 Detects a 3-column side whose **middle column** is depth-offset — closer
 ("front", middle boxes larger) or farther ("back", smaller). Both break
-row-based clustering the same way, so both fire one flag and route the
-side to a column-based build. Needs ≥4 boxes. Guards, in order:
+row-based `cy` clustering the same way (the middle column's `cy` is
+perspective-shifted from the sides at the same physical layer), so both
+fire one flag and route the side to a column-based build. Needs ≥4 boxes.
+Guards, in order:
 1. `min_per_col` boxes per column.
 2. **Balanced columns** (`max-min ≤ 1`).
 3. **Cluster gap ≥ `cluster_gap_min_frac·median_box_width`** — rejects
    k=3 splitting one wide detection's cx-noise into fake columns.
-4. **Middle is an outlier vs BOTH sides** on area + (w or h).
+4. **Consensus outlier test.** A real depth offset scales the middle
+   column's area, width, AND height together, so instead of one hard area
+   gate we require:
+   - the middle is the **unanimous extreme** — larger than both sides on
+     area *and* w *and* h (front), or smaller on all three (back); and
+   - it clears **≥`min_votes` (2) of 3** per-dimension ratio bars
+     (`area_ratio`, `w_ratio`, `h_ratio`), which are gentle (1.10 / 1.05 /
+     1.05) since the cross-dimension agreement carries the robustness.
+
+   Debug reports `front_votes` / `back_votes` alongside the direction.
+   (Guards 2–3 keep the gentle bars from firing on a uniform side split
+   by noise.)
+
+**Cross-side inference.** The vote is still per-side, and the same offset
+can look much milder from the opposite camera (front on one side ⇒ back
+on the other) and miss the vote. So the orchestrator (§12) pairs
+Side1↔Side3 and Side2↔Side4: if one side fires MFB and its partner is
+**structurally eligible** (passed guards 1–3 — `mf_dbg` has a
+`direction`) but didn't fire, the partner is re-run with
+`force_middle_front_back=True` and routed to the column build too. It
+only takes effect if the partner really has three balanced columns.
 
 ## 7. Matrix builders
 - `build_matrix_from_layers(df, layers)` — normal sides. Row 0 = top;
@@ -129,15 +148,52 @@ side to a column-based build. Needs ≥4 boxes. Guards, in order:
   **Bottom-aligned**: shorter columns get `None` padding at the *top*,
   so every column's bottom box lands on the bottom row.
 
-## 8. Per-side analysis — `analyze_pallet(...)`
+## 8. Per-side analysis — `analyze_pallet(..., drop_background=False)`
 1. Load, compute `w,h,cx,cy`.
-2. Width-type boxes.
-3. `detect_middle_front_back`.
-4. If MFB → `build_matrix_from_columns` (fall back to layers if kmeans
+2. **Other-pallet removal** (`drop_background=True`, stack sides only),
+   two stages: `_drop_background_boxes` (pallet *behind*) then
+   `_drop_edge_background_by_cx` (pallet *to the side*). Both dropped-id
+   lists are merged into `debug.background_dropped`.
+3. Width-type boxes.
+4. `detect_middle_front_back`.
+5. If MFB → `build_matrix_from_columns` (fall back to layers if kmeans
    fails). Else → cluster `cy` (§5) → `build_matrix_from_layers`.
 
 Returns `{num_layers, matrix_ids, matrix_types, method_used,
-middle_front_back, width_mode, debug}`.
+middle_front_back, width_mode, debug}` (debug includes
+`background_dropped`).
+
+### `_drop_background_boxes(df, ratio_thresh)` — pallet *behind*
+Removes detections from a pallet standing **behind** this one — those
+boxes appear dramatically shorter, so the sorted box heights show one
+large multiplicative jump between the near (real) boxes and the far ones.
+Split at the biggest consecutive-height ratio and keep the taller group,
+but only if that ratio ≥ **`background_height_ratio`** (1.5). Height is
+orientation-invariant on stack sides (a box stands the same height
+regardless of w/l facing), so within-pallet variation is only
+perspective/top-thinning (≤~1.3×), well below a background jump (≥1.6×).
+
+### `_drop_edge_background_by_cx(df, empty_frac, minority_max_frac)` — pallet *to the side*
+Catches a pallet off to one side, whose boxes the height filter misses
+(they aren't shorter). A separate pallet sits beyond an empty **aisle** —
+an x-strip covered by **no box**. Find the widest such strip; if it's ≥
+**`background_cx_empty_frac`** × median box width and the smaller side is
+≤ **`background_cx_minority_max_frac`** of all boxes, drop that side. It
+measures empty space between box *edges*, not centre spacing, so mixing
+`w`/`l` facings can't fake an aisle: within a pallet, adjacent columns'
+boxes touch/overlap in x whatever their orientation. Deliberately
+conservative (bias: keep background over cutting a real box).
+
+**Both are stack-sides-only** — on a top-view (ceiling) image box height
+flips with orientation and cx layout differs, so both would
+false-trigger. Caller (`build_pallet_side_matrices`) passes
+`drop_background=True` for `_STACK_VIEW_SIDES` only.
+
+**Tuning (in `Params`):** `background_height_ratio` (1.5),
+`background_cx_empty_frac` (1.0 — "a whole box could fit in the gap";
+raise = stricter/removes fewer), `background_cx_minority_max_frac` (0.34).
+All three bias toward under-removal; raise the two ratios to be even more
+conservative.
 
 ## 9. Side-code mapping & file pairing
 - `_SIDE_CODE_TO_NAME`, `_STACK_VIEW_SIDES/_ORDER` — the canonical maps.
@@ -174,8 +230,10 @@ No `-99` here (grid measures against itself, nothing is "beyond max").
   no pair is evaluable.
 
 ## 12. Orchestration — `build_pallet_side_matrices(pid, root_dir, params)`
-The step-1 entry point. Analyzes each side, then walks four checks in
-**strict priority** (first to fire wins):
+The step-1 entry point. Analyzes each side (`drop_background=True` for
+stack sides), then applies **cross-side MFB inference** (§6) over the
+Side1↔Side3 / Side2↔Side4 pairs, then walks four checks in **strict
+priority** (first to fire wins):
 1. **UKN gate** — any of Side1..4 missing or empty → `gridbased=-1,
    -111 downstream`. Single source of truth for missing sides.
 2. **Negative width check** — all 4 stack sides `two_type` (no `s`
@@ -213,4 +271,10 @@ python Firststep_matrix_building_decide_gridbasedornot.py <pallet_id> <root_dir>
   reason string matters.
 - **UKN is single-sourced** in step 1; don't add a parallel missing-side
   check downstream.
+- **Other-pallet removal is stack-sides-only** (§8) — both the height
+  stage (pallet behind) and the cx-aisle stage (pallet to the side). On
+  ceiling top-views box height flips with orientation and the cx layout
+  differs, so both would wrongly drop real boxes. All three thresholds
+  bias toward under-removal (keep background over cutting a real box);
+  tune them in `Params`.
 - **`kmeans_1d_k` returns `None` for `< k` points** — callers guard it.

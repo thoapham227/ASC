@@ -253,9 +253,9 @@ folder = not_work_file_path
 # pallet_id ="1779303588" #MFB SOLVED
 # pallet_id = '1779302791' #cone, SOLVED
 # ne needs to be removed --- Solved
-#pallet_id ='1779288419' #Still MFB side 2
-# pallet_id ='1779288058' # problems with so many background boxes
-pallet_id ='1779288823' #side 4 of this one is very special. Think about solving it or not later.
+# pallet_id ="1779288419" --- MFB solved
+# pallet_id ='1779288058' # problems with so many background boxes - SOLVED
+pallet_id ='1779288823' #side 4 122.90, picking boxes on far left , have to remove background boxes another time.c
 final, info = main(pallet_id, root_dir=str(folder))
 print_info_pretty(info)
 print("got", final)

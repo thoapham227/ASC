@@ -35,13 +35,20 @@ Pipeline (in order)
 4. For each detected box, compute the median corrected depth over the
    central inset region (default: middle 40% x 40% of the bbox -- a
    group of pixels, not a single point).
-5. Determine the expected number of depth clusters from the trailing
-   sentinels in ``box_count_per_layer`` (k=1 / 2 / 3).
-
-6. 1-D k-means on the per-box median depths with that k. Sort clusters
-   by depth ascending so cluster 1 = topmost (smallest depth).
-7. Build the per-box table (id, depth, cluster group, group name) and
-   the aggregated counts per group.
+5. Assign each box to a physical top-layer using the box height
+   (``assign_depth_layers``) -- data-driven, NOT forced to a
+   matrix-dictated cluster count. The stack is ``n_layers`` boxes tall
+   between the top surface and the ground (``total_depth``), so one box
+   height is ``h_box = (total_depth - top_depth) / n_layers`` and each
+   box snaps to the nearest shelf (idx 0 = top, 1 = top-1, ...). A
+   uniformly-full top stays a single layer instead of being split into
+   phantom clusters; ``k_actual`` = deepest occupied shelf + 1.
+   ``k_expected`` (from the trailing ``-1`` sentinels) is kept only as
+   the reconciliation target that step 4 checks against ``k_actual`` --
+   a mismatch is a real matrix-vs-depth disagreement, surfaced rather
+   than masked.
+6. Build the per-box table (id, depth, layer group, group name) and the
+   aggregated counts per group.
 
 The result is a dict that ``run_pipeline`` can fold into its return
 value alongside ``firststep``, ``classification``, and ``summary``.
@@ -56,8 +63,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-
-from Firststep_matrix_building_decide_gridbasedornot import kmeans_1d_k
 
 
 # ---------- env loading ----------
@@ -102,6 +107,10 @@ def _load_dotenv_simple() -> None:
 CEILING_SIDE_CODE = "245_0"
 DEFAULT_INSET_FRAC = 0.30          # keep middle 1 - 2*inset on each axis
 MIN_VALID_PIXELS_PER_BOX = 20      # below this, skip the box and log
+# Minimum depth gap (metres) that counts as a real layer step, used only
+# in the fallback when the rig constant is missing. A real shelf step is a
+# box height (~0.1-0.3 m); detector depth noise is ~0.01-0.03 m.
+DEFAULT_LAYER_GAP_FLOOR = 0.05
 
 
 # ---------- Lexington rule check ----------
@@ -267,43 +276,59 @@ def expected_clusters(box_count_per_layer: List[int]) -> int:
     return 1  # fallback; rule check should have caught everything else
 
 
-def cluster_box_depths(depths: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
-    """1-D k-means on depths with sorted-ascending cluster labels.
-    Cluster 1 = topmost (smallest depth). Returns (labels_1indexed, sorted_centers).
-    Falls back to k = len(depths) if there are fewer points than k.
-    """
-    n = depths.size
-    if n == 0:
-        return np.array([], dtype=int), np.array([], dtype=float)
-    actual_k = min(k, n)
-    if actual_k == 1:
-        return np.ones(n, dtype=int), np.array([float(np.median(depths))])
-    res = kmeans_1d_k(depths.astype(float), k=actual_k, n_init=12)
-    if res is None:
-        # extremely unlikely with our small n; fall back to a single cluster
-        return np.ones(n, dtype=int), np.array([float(np.median(depths))])
-    centers = np.asarray(res["centers"], dtype=float)
-    labels_raw = np.asarray(res["labels"], dtype=int)
-    order = np.argsort(centers)             # ascending depth
-    remap = np.empty_like(order)
-    remap[order] = np.arange(len(order))
-    labels = remap[labels_raw] + 1          # 1-indexed
-    return labels, centers[order]
-
-
-def estimate_h_box(
-    sorted_centers: np.ndarray,
-    n_layers: int,
+def assign_depth_layers(
+    depths: np.ndarray,
     total_depth: float,
-) -> float:
-    """If k>=2, take the median gap between consecutive sorted centers
-    (each gap is approximately one box height). If k==1, derive from the
-    full stack height: h_box = (total_depth - top_depth) / n_layers."""
-    if sorted_centers.size >= 2:
-        return float(np.median(np.diff(sorted_centers)))
-    if sorted_centers.size == 1 and n_layers > 0:
-        return float((total_depth - sorted_centers[0]) / n_layers)
-    return 0.0
+    n_layers: int,
+    gap_floor: float = DEFAULT_LAYER_GAP_FLOOR,
+) -> Tuple[np.ndarray, int, float, Optional[float]]:
+    """Assign each ceiling box to a physical top-layer index using the box
+    height -- data-driven, NOT forced to a matrix-dictated cluster count.
+
+    The ceiling sees the top-most box of each column; those tops sit on
+    shelves one box height apart. The stack is ``n_layers`` boxes tall
+    between the top surface (smallest depth) and the ground
+    (``total_depth``), so one box height is
+    ``h_box = (total_depth - top_depth) / n_layers``. Each box's depth
+    snaps to the nearest shelf: ``idx = round((depth - top_depth)/h_box)``
+    (idx 0 = top layer, 1 = top-1, ...). A uniformly-full top therefore
+    collapses to a single layer instead of being split into phantom
+    clusters, and a genuinely partial top shows boxes on deeper shelves.
+
+    Falls back to cutting at raw depth gaps > ``gap_floor`` if the rig
+    constant is missing/implausible.
+
+    Returns ``(group_1indexed, k_actual, top_depth, h_box)`` where
+    ``group = idx + 1`` and ``k_actual`` = deepest occupied shelf + 1
+    (how many layers deep the visible structure goes).
+    """
+    depths = np.asarray(depths, dtype=float)
+    if depths.size == 0:
+        return np.array([], dtype=int), 0, 0.0, None
+    top_depth = float(np.min(depths))
+
+    h_box: Optional[float] = None
+    if total_depth > top_depth and n_layers > 0:
+        h_box = (total_depth - top_depth) / n_layers
+
+    if h_box is not None and h_box > gap_floor:
+        idx = np.rint((depths - top_depth) / h_box).astype(int)
+        idx = np.clip(idx, 0, None)
+    else:
+        # Fallback: sequential layers cut at raw depth gaps.
+        order = np.argsort(depths)
+        idx_sorted = np.zeros(depths.size, dtype=int)
+        cur = 0
+        for i in range(1, depths.size):
+            if depths[order[i]] - depths[order[i - 1]] > gap_floor:
+                cur += 1
+            idx_sorted[i] = cur
+        idx = np.empty(depths.size, dtype=int)
+        idx[order] = idx_sorted
+
+    groups = idx + 1
+    k_actual = int(idx.max()) + 1
+    return groups, k_actual, top_depth, h_box
 
 
 # ---------- main entry ----------
@@ -313,6 +338,7 @@ def run_step3(
     pallet_id: Optional[str] = None,
     root_dir: Optional[str] = None,
     inset_frac: float = DEFAULT_INSET_FRAC,
+    layer_gap_floor: float = DEFAULT_LAYER_GAP_FLOOR,
 ) -> Dict[str, Any]:
     """Run rule check + offset + clustering. Returns a single dict to
     fold into ``run_pipeline``'s return."""
@@ -385,16 +411,31 @@ def run_step3(
             "total_box_count": -999,
         }
 
-    # 5-6. Cluster
+    # 5-6. Assign each box to a physical top-layer using the box height
+    # (data-driven; NOT forced to a matrix-dictated cluster count). The
+    # matrix's k_expected is kept only as the reconciliation target that
+    # step 4 checks against k_actual.
     bcpl = list(summary.get("box_count_per_layer") or [])
     k_expected = expected_clusters(bcpl)
-    depths = np.array([b["median_depth"] for b in per_box_records])
-    labels, sorted_centers = cluster_box_depths(depths, k_expected)
-
-    # 7. h_box and table
     total_depth = float(os.environ.get("total_Depth_from_camera_to_Ground", "0") or 0)
     n_layers = int(summary.get("n_layers") or 0)
-    h_box = estimate_h_box(sorted_centers, n_layers, total_depth)
+    depths = np.array([b["median_depth"] for b in per_box_records])
+    labels, k_actual, top_depth, h_box_geom = assign_depth_layers(
+        depths, total_depth, n_layers, gap_floor=layer_gap_floor,
+    )
+
+    # 7. cluster centres (per-group median depth, ascending) + box height.
+    occupied = sorted({int(g) for g in labels})
+    sorted_centers = np.array(
+        [float(np.median(depths[labels == g])) for g in occupied], dtype=float
+    )
+    # Prefer the geometry box height; else the observed inter-shelf gap.
+    if h_box_geom is not None:
+        h_box = float(h_box_geom)
+    elif sorted_centers.size >= 2:
+        h_box = float(np.median(np.diff(sorted_centers)))
+    else:
+        h_box = 0.0
 
     group_names = {1: "top", 2: "top-1", 3: "top-2"}
     per_box_table: List[Dict[str, Any]] = []
@@ -421,9 +462,10 @@ def run_step3(
         "box_csv": str(box_path),
         "offset_csv": offset_csv,
         "k_expected": k_expected,
-        "k_actual": int(sorted_centers.size),
+        "k_actual": int(k_actual),
         "cluster_centers_depth": sorted_centers.tolist(),
         "h_box_estimate": h_box,
+        "top_depth": top_depth,
         "total_depth_from_camera_to_ground": total_depth,
         "per_box": per_box_table,
         "counts_by_group": counts_by_group,
