@@ -350,6 +350,13 @@ def run_step3(
 
     # 4. Per-box median depth, both pre- and post-offset over the same inset.
     boxes_df = pd.read_csv(box_path, encoding="utf-8-sig")
+    # Only real cartons count toward the top layer. The ceiling detector
+    # can also emit non-box classes (e.g. "cone"), which would inflate the
+    # top count and make it disagree with the side-view box count.
+    if "class_name" in boxes_df.columns:
+        boxes_df = boxes_df[
+            boxes_df["class_name"].astype(str).str.strip().str.lower() == "box_rec"
+        ]
     per_box_records: List[Dict[str, Any]] = []
     skipped: List[int] = []
     for _, row in boxes_df.iterrows():

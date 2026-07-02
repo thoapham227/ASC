@@ -33,7 +33,7 @@ Usage:
     final, info = main("1778163527", root_dir=r"C:\\path\\to\\Batch 2")
 
     # As a CLI:
-    python box_count_consolidation_call.py <pallet_id> [<root_dir>]
+    python retired_box_count_consolidation_call.py <pallet_id> [<root_dir>]
 
 If ``root_dir`` is omitted, falls back to ``PALLET_DATA_ROOT`` in the
 environment / .env file.
@@ -137,33 +137,13 @@ def _build_info(result: Dict[str, Any]) -> Dict[str, Any]:
                 row[key] = round(float(row[key]), 3)
         depth_rows.append(row)
 
-    # Extract layer clustering method info from each side's debug data
-    layer_cluster_info = {}
+    # Layer-clustering method per side (e.g. "layers" or
+    # "middle_front_back_columns").
     debug_by_side = fs.get("debug_by_side") or {}
-    for side, debug_data in debug_by_side.items():
-        method = debug_data.get("method_used", "unknown")
-        layer_debug = (debug_data.get("debug") or {}).get("layer_debug") or {}
-        
-        # Extract correction value for slant or other relevant info
-        info_str = method
-        if "slant_adj" in method:
-            # For slant, show the slope (m value) and score
-            slant_m = layer_debug.get("slant_m")
-            candidate_scores = layer_debug.get("candidate_scores", {})
-            if "slant_adj" in candidate_scores:
-                slant_score = candidate_scores["slant_adj"]
-                score_val = slant_score.get('score', '?')
-                if slant_m is not None:
-                    info_str = f"{method} (m={slant_m:.6f}, score={score_val:.4f})"
-                else:
-                    info_str = f"{method} (score={score_val:.4f})"
-        elif "height_corrected" in method:
-            candidate_scores = layer_debug.get("candidate_scores", {})
-            if "height_corrected_y2" in candidate_scores:
-                score = candidate_scores["height_corrected_y2"]
-                info_str = f"{method} (score={score.get('score', '?'):.4f}, beta={layer_debug.get('height_corr_beta', '?')})"
-        
-        layer_cluster_info[side] = info_str
+    layer_cluster_info = {
+        side: debug_data.get("method_used", "unknown")
+        for side, debug_data in debug_by_side.items()
+    }
     
     info = {
         "pallet_id": summary.get("pallet_id"),
@@ -210,7 +190,7 @@ def main(
         final, info = main("1778163527", root_dir=r"C:\\path\\to\\Batch 2")
 
     Or as a CLI (argv parsed when pallet_id is not given):
-        python box_count_consolidation_call.py <pallet_id> [<root_dir>]
+        python retired_box_count_consolidation_call.py <pallet_id> [<root_dir>]
 
     The pipeline's own verbose stdout is suppressed -- the caller is in
     charge of which fields from ``info`` (if any) to print.

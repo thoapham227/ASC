@@ -21,7 +21,7 @@ Usage:
     final, info = main("1778163527", root_dir=r"C:\\path\\to\\Batch 2")
 
     # As a CLI:
-    python box_count_consolidation_call.py <pallet_id> [<root_dir>]
+    python retired_box_count_consolidation_call.py <pallet_id> [<root_dir>]
 
 If ``root_dir`` is omitted, falls back to ``PALLET_DATA_ROOT`` in the
 environment / .env file.
@@ -203,7 +203,7 @@ def main(
         final, info = main("1778163527", root_dir=r"C:\\path\\to\\Batch 2")
 
     Or as a CLI (argv parsed when pallet_id is not given):
-        python box_count_consolidation_call.py <pallet_id> [<root_dir>]
+        python retired_box_count_consolidation_call.py <pallet_id> [<root_dir>]
 
     The pipeline's own verbose stdout is suppressed -- the caller is in
     charge of which fields from ``info`` (if any) to print.

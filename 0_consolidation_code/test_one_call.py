@@ -1,8 +1,16 @@
 import json
+import os
 import re
 from pathlib import Path
 
 from box_count_consolidation_Crosser import main
+# Thirdstep's loader searches both .env and the repo-root daniel.env
+# (Crosser's only looks for .env in the cwd).
+from Thirdstep_ceiling_top_layer_count import _load_dotenv_simple
+
+# Load WORK_FILE_PATH / NOT_WORK_FILE_PATH (and the rest of the env) from
+# .env / daniel.env so the data folders aren't hardcoded here.
+_load_dotenv_simple()
 
 
 DISPLAY_LABELS = {
@@ -21,8 +29,7 @@ DISPLAY_LABELS = {
     "standard_max_layers": "Standard max layers",
     "wls_lines": "WLS lines",
     "layer_cluster_info": "Layer cluster info",
-    "depth_rows": "Depth rows",
-    "depth_violate": "Depth violation code",
+      "depth_violate": "Depth violation code",
     "depth_reason": "Depth reason",
     "k_expected": "Expected K",
     "k_actual": "Actual K",
@@ -159,22 +166,28 @@ def print_info_pretty(info):
 #
 PID_RE = re.compile(r"(\d{10})")
 # batch 2 is good
-# folder = Path(r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 2")
-# Batch 4 now not good
-folder = Path(r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 4")
+work_file_path = Path(os.environ["WORK_FILE_PATH"])
+#not good
+not_work_file_path = Path(os.environ["NOT_WORK_FILE_PATH"])
 
 # Map each pid to the set of "tags" (side code + file type) we found.
 # Tags we care about for completeness: the 6 entries in REQUIRED below.
-REQUIRED = {
-    "152_0_box_coord",   # Side1 detections
-    "152_90_box_coord",  # Side2 detections
-    "122_0_box_coord",   # Side3 detections
-    "122_90_box_coord",  # Side4 detections
-    "245_0_box_coord",   # ceiling detections
-    "245_0_depth_raw",   # ceiling depth grid
-}
-# Filenames look like img_<side_code>_<pid>_<suffix>.csv. We extract
-# (side_code, suffix-without-extension) and check it's in REQUIRED.
+
+#################################
+####################################
+#######################
+
+# folder = work_file_path
+# REQUIRED = {
+#     "152_0_box_coord",   # Side1 detections
+#     "152_90_box_coord",  #  detections
+#     "122_0_box_coord",   # Side3 detections
+#     "122_90_box_coord",  # Side4 detections
+#     "245_0_box_coord",   # ceiling detections
+#     "245_0_depth_raw",   # ceiling depth grid
+# }
+# # Filenames look like img_<side_code>_<pid>_<suffix>.csv. We extract
+# # (side_code, suffix-without-extension) and check it's in REQUIRED.
 # TAG_RE = re.compile(
 #     r"img_(?P<side>122_0|122_90|152_0|152_90|245_0)_\d{10}_(?P<suffix>box_coord|depth_raw)\.csv$",
 #     re.IGNORECASE,
@@ -225,70 +238,23 @@ REQUIRED = {
 # print()
 # print(f"RESULT over {len(complete)} complete pallets: "
 #       f"{ok} resolved | {violate_999} -999 || {violate_111} -111  {err} exceptions")
-#
-#
 
-  #      ______________________________________________________________
-# TEST MANY PALLET IDs ON REMOTE/LOCAL ROOT
-# root_dir = r"D:\ASC"
-# "1782915204", "1782915480", "1782916030", "1782916075", "1782916143",
-#     "1782916189", "1782916265", "1782916431", "1782916503", "1782916548",
-#     "1782916700", "1782916961", "1782917006", "1782917070", "1782917115",
-#     "1782917401", "1782917722", "1782920567", "1782920659", "1782920812",
-#     "1782920905", "1782921204", "1782921249", "1782921301", "1782921410",
-#     "1782921530", "1782921574", "1782921675", "1782921742", "1782921932",
-#     "1782921976", "1782922282", "1782922327", "1782922389", "1782922628",
-#     "1782922757", "1782923040", "1782923383", "1782923601", "1782923711",
-# 18: "1782924089", "1782924426",
-# See another box on 122_0: "1782924471",
-# pids = [
-#         "1782924089", "1782924426", "1782924471", "1782924515", "1782924576",
-#     "1782924719", "1782924764", "1782924864", "1782924909", "1782924970",
-#     "1782925076", "1782925140", "1782925210", "1782925317", "1782925483",
-#     "1782925528", "1782925628", "1782925841", "1782926122", "1782926193",
-#     "1782926291", "1782926472", "1782926520", "1782926710", "1782926755",
-#     "1782926851", "1782926925", "1782927099", "1782927946", "1782928118",
-# ]
-#
-# # Keep order, remove duplicates if any were pasted twice.
-# pids = list(dict.fromkeys(pids))
-#
-# import time
-#
-# ok = violate_999 = violate_111 = err = 0
-# print(f"Running {len(pids)} pids on root_dir={root_dir}\n")
-# per_pid_times = []
-#
-# for pid in pids:
-#     t0 = time.time()
-#     try:
-#         final, info = main(pid, root_dir=root_dir)
-#         reason = info.get("reason")
-#         if final == -999:
-#             violate_999 += 1
-#         elif final == -111:
-#             violate_111 += 1
-#         else:
-#             ok += 1
-#         elapsed = time.time() - t0
-#         per_pid_times.append((pid, elapsed))
-#         print(f"{pid}: {final} ({elapsed:.2f}s)  reason={reason}")
-#     except Exception as e:
-#         err += 1
-#         elapsed = time.time() - t0
-#         per_pid_times.append((pid, elapsed))
-#         print(f"{pid}: ERROR ({elapsed:.2f}s) {e!r}")
-#
-# print()
-# if per_pid_times:
-#     avg_time = sum(t for _, t in per_pid_times) / len(per_pid_times)
-#     print(f"Average per-pallet: {avg_time:.2f}s")
-# print(
-#     f"RESULT over {len(pids)} pids: "
-#     f"{ok} resolved | {violate_999} -999 | {violate_111} -111 | {err} exceptions"
-# )
+###########################
+##################################
+###################
+
 
 # Optional: single-pallet deep debug block (uncomment when needed).
-final, info = main("1779289160", root_dir=str(folder))
+folder = not_work_file_path
+
+#pallet_id ="1779251004" # 245_0 missing 1 box, just count only 2 box, instead of 3
+# pallet_id ="1779287767" #got an extra box, id 8 on 122_0
+# pallet_id = "1779283895" #this is real problem, middle front/back to strict ---> SOLVED
+# pallet_id ="1779303588" #MFB SOLVED
+pallet_id = '1779302791' #cone needs to be removed --- Solved
+# pallet_id ='1779288419'
+# pallet_id ='1779288058'
+# pallet_id ='1779288823'
+final, info = main(pallet_id, root_dir=str(folder))
 print("got", final)
 print_info_pretty(info)

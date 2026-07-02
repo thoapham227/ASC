@@ -40,7 +40,7 @@ import re
 import sys
 import json
 import argparse
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple
 
 import numpy as np
@@ -74,26 +74,6 @@ def robust_sigma(x: np.ndarray, mode: str = "mad") -> float:
     raise ValueError("spread_mode must be 'std' or 'mad'")
 
 
-def fit_line(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    ok = ~(np.isnan(x) | np.isnan(y))
-    x, y = x[ok], y[ok]
-    if x.size < 2:
-        return 0.0, float(np.median(y)) if y.size else 0.0
-    A = np.vstack([x, np.ones_like(x)]).T
-    m, b = np.linalg.lstsq(A, y, rcond=None)[0]
-    return float(m), float(b)
-
-
-def corr_abs(x: np.ndarray, y: np.ndarray) -> float:
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    if x.size < 2 or np.std(x) < 1e-9 or np.std(y) < 1e-9:
-        return 0.0
-    return float(abs(np.corrcoef(x, y)[0, 1]))
-
-
 # --------------------------------------------------------------------
 # IO
 # --------------------------------------------------------------------
@@ -123,12 +103,6 @@ def load_detections(path: str) -> pd.DataFrame:
     if "id" not in df.columns:
         df["id"] = np.arange(len(df))
     return df
-
-
-def get_image_height(image_path: Optional[str], df: pd.DataFrame) -> float:
-    if image_path and Image is not None and os.path.exists(image_path):
-        return float(Image.open(image_path).size[1])
-    return float(df["y2"].max())
 
 
 # --------------------------------------------------------------------
@@ -305,7 +279,25 @@ def detect_layers_cluster(
     d75 = float(np.quantile(dif, 0.75))
     gap_ratio = d25 / d75 if d75 > 1e-9 else 1.0
 
-    if gap_ratio < gap_ratio_thresh:
+    # Preferred path: split the cy-gaps into "within-layer" (small) and
+    # "between-layer" (large) modes and drop eps in the VALLEY between
+    # them. This is derived purely from the box centers -- it deliberately
+    # does NOT use the bounding-box height. Boxes are oversized, so
+    # median_h is ~2x the true layer spacing; the old eps_h floor
+    # (max(eps_h, 1.5*d25)) overshot the real inter-layer gap and made the
+    # greedy clusterer chain a slightly-high box (e.g. a perspective-tilted
+    # right-column box) up into the layer above. The valley sits safely
+    # between the largest within-layer gap and the smallest between-layer
+    # gap, so ordinary within-layer tilt no longer triggers a false merge.
+    ok, gap_dbg, gap_labels = decide_two_type(dif, ratio_min=1.8, sep_mult=1.5, spread_mode="mad")
+    if ok and gap_labels is not None:
+        within = dif[gap_labels == 0]
+        between = dif[gap_labels == 1]
+        eps = 0.5 * (float(within.max()) + float(between.min()))
+        gap_mode = "gap_valley"
+    elif gap_ratio < gap_ratio_thresh:
+        # Bimodal-looking but the two-mode split wasn't confident: keep the
+        # legacy formula so pallets that already work are unaffected.
         eps = max(eps_h, 1.5 * d25)
         gap_mode = "bimodal-ish"
     else:
@@ -325,28 +317,6 @@ def layers_from_labels(labels: np.ndarray, v_used: np.ndarray) -> List[List[int]
     layers = [np.where(labels == lid)[0].tolist() for lid in np.unique(labels)]
     meds = [float(np.median(v_used[idx])) for idx in layers]
     return [layers[i] for i in np.argsort(meds)]
-
-
-def score_layers(
-    v_used: np.ndarray,
-    layers: List[List[int]],
-    spread_mode: str = "mad",
-    max_boxes_per_layer: int = 5,
-) -> Dict[str, Any]:
-    if not layers:
-        return {"score": 0.0}
-    meds = np.array([np.median(v_used[idx]) for idx in layers], dtype=float)
-    spreads = [robust_sigma(v_used[idx], mode=spread_mode) for idx in layers]
-    counts = [len(idx) for idx in layers]
-
-    within = float(np.median(spreads)) if spreads else 0.0
-    between = float(np.median(np.diff(np.sort(meds)))) if meds.size >= 2 else 0.0
-    base = between / (within + 1e-6)
-
-    over = sum(c - max_boxes_per_layer for c in counts if c > max_boxes_per_layer)
-    penalty = 0.85 ** over if over else 1.0
-
-    return {"score": float(base * penalty), "within_median": within, "between_median": between, "counts": counts}
 
 
 # --------------------------------------------------------------------
@@ -442,10 +412,6 @@ def detect_middle_front_back(
         }
 
     left, mid, right = stats[0], stats[1], stats[2]
-    # "front" case uses max(side) so mid must beat the bigger side too.
-    # "back" case uses min(side) so mid must be smaller than the smaller
-    # side -- both directions require the middle to be a clear outlier
-    # against BOTH sides, not just one.
     side_area_max = max(left["area_med"], right["area_med"])
     side_area_min = min(left["area_med"], right["area_med"])
     side_w_max = max(left["w_med"], right["w_med"])
@@ -453,27 +419,50 @@ def detect_middle_front_back(
     side_h_max = max(left["h_med"], right["h_med"])
     side_h_min = min(left["h_med"], right["h_med"])
 
-    # Front case (middle bigger than both sides).
+    # Consensus test: a real depth offset shrinks/grows the middle
+    # column's area, width AND height together. So instead of a single
+    # hard area gate (brittle -- a mild offset can miss it by a hair while
+    # w/h clearly agree), we require:
+    #   1. the middle is the UNANIMOUS extreme -- larger than both sides on
+    #      every dimension (front) or smaller on every dimension (back), and
+    #   2. at least 2 of the 3 per-dimension ratios clear their (gentle)
+    #      thresholds.
+    # The balanced-columns and gap_to_width guards above already ensure
+    # this only runs on three genuinely separated, evenly-stacked columns,
+    # so the softer bars can't fire on a uniform side split by noise.
+    min_votes = 2
+
+    # Front case (middle bigger than both sides on area / w / h).
     area_ratio_front = mid["area_med"] / (side_area_max + 1e-9)
     w_ratio_front = mid["w_med"] / (side_w_max + 1e-9)
     h_ratio_front = mid["h_med"] / (side_h_max + 1e-9)
-    front_ok = (
-        mid["area_med"] >= left["area_med"]
-        and mid["area_med"] >= right["area_med"]
-        and area_ratio_front >= area_ratio_thresh
-        and (w_ratio_front >= w_ratio_thresh or h_ratio_front >= h_ratio_thresh)
+    front_unanimous = (
+        mid["area_med"] >= side_area_max
+        and mid["w_med"] >= side_w_max
+        and mid["h_med"] >= side_h_max
     )
+    front_votes = (
+        int(area_ratio_front >= area_ratio_thresh)
+        + int(w_ratio_front >= w_ratio_thresh)
+        + int(h_ratio_front >= h_ratio_thresh)
+    )
+    front_ok = front_unanimous and front_votes >= min_votes
 
     # Back case (middle smaller than both sides) -- mirror of front.
     area_ratio_back = side_area_min / (mid["area_med"] + 1e-9)
     w_ratio_back = side_w_min / (mid["w_med"] + 1e-9)
     h_ratio_back = side_h_min / (mid["h_med"] + 1e-9)
-    back_ok = (
-        mid["area_med"] <= left["area_med"]
-        and mid["area_med"] <= right["area_med"]
-        and area_ratio_back >= area_ratio_thresh
-        and (w_ratio_back >= w_ratio_thresh or h_ratio_back >= h_ratio_thresh)
+    back_unanimous = (
+        mid["area_med"] <= side_area_min
+        and mid["w_med"] <= side_w_min
+        and mid["h_med"] <= side_h_min
     )
+    back_votes = (
+        int(area_ratio_back >= area_ratio_thresh)
+        + int(w_ratio_back >= w_ratio_thresh)
+        + int(h_ratio_back >= h_ratio_thresh)
+    )
+    back_ok = back_unanimous and back_votes >= min_votes
 
     flag = bool(front_ok or back_ok)
     direction = "front" if front_ok else ("back" if back_ok else "none")
@@ -482,6 +471,9 @@ def detect_middle_front_back(
         "centers": centers.tolist(),
         "counts": counts,
         "direction": direction,
+        "front_votes": front_votes,
+        "back_votes": back_votes,
+        "min_votes": min_votes,
         "area_ratio_front": float(area_ratio_front),
         "w_ratio_front": float(w_ratio_front),
         "h_ratio_front": float(h_ratio_front),
@@ -592,16 +584,10 @@ def build_matrix_from_columns(
 class Params:
     spread_mode: str = "mad"
 
-    # slant gating
-    slant_corr_thresh: float = 0.25
-    slant_xspan_factor: float = 0.60
-
-    # method B (layer cluster)
+    # layer cluster (eps is chosen from the cy-gap valley; these only
+    # feed the degenerate fallback in detect_layers_cluster)
     eps_factor: float = 0.35
     gap_ratio_thresh: float = 0.55
-
-    # sanity
-    max_boxes_per_layer: int = 5
 
     # width typing
     width_ratio_min: float = 1.20
@@ -610,8 +596,12 @@ class Params:
     # middle-front-or-back detector (3-column with perspective offset,
     # either direction)
     middle_front_back_min_per_col: int = 1
-    middle_front_back_area_ratio: float = 1.18
-    middle_front_back_w_ratio: float = 1.10
+    # Per-dimension outlier bars for the middle column. Gentle, because
+    # detect_middle_front_back now requires the middle to be the unanimous
+    # extreme on all three dims AND to clear >=2 of these bars (consensus),
+    # rather than passing a single hard area gate.
+    middle_front_back_area_ratio: float = 1.10
+    middle_front_back_w_ratio: float = 1.05
     middle_front_back_h_ratio: float = 1.05
     # min gap between adjacent cluster centers (as a fraction of the
     # median box width). Rejects false positives where k=3 splits the
@@ -620,23 +610,10 @@ class Params:
     # physical for two distinct columns.
     middle_front_back_cluster_gap_min_frac: float = 0.5
 
-    # height-aware coordinate candidate (corrects perspective/height bias)
-    enable_height_correction: bool = True
-    height_corr_beta: float = 0.40
-
 
 # --------------------------------------------------------------------
 # Per-side analysis
 # --------------------------------------------------------------------
-
-def _detect_layers(df: pd.DataFrame, v_signal: np.ndarray, median_h: float, params: Params) -> List[List[int]]:
-    res = detect_layers_cluster(
-        v_signal, median_h,
-        eps_factor=params.eps_factor,
-        gap_ratio_thresh=params.gap_ratio_thresh,
-    )
-    return layers_from_labels(res["labels"], v_signal)
-
 
 def analyze_pallet(
     detections_path: str,
@@ -662,7 +639,6 @@ def analyze_pallet(
                 "middle_front_back_debug": {"reason": "empty_detections"},
                 "layer_debug": {},
                 "width_debug": {"reason": "empty_detections"},
-                "params": params.__dict__,
             },
         }
 
@@ -700,59 +676,24 @@ def analyze_pallet(
             mf_dbg = {**mf_dbg, "demoted_reason": "column_build_failed", "column_debug": col_dbg}
 
     if not middle_front_back:
-        H = get_image_height(image_path, df)
         median_h = float(np.median(df["h"].to_numpy(dtype=float)))
-        cx = df["cx"].to_numpy(dtype=float)
         cy = df["cy"].to_numpy(dtype=float)
 
-        xspan = float(np.max(cx) - np.min(cx)) if cx.size else 0.0
-        w_med = float(np.median(df["w"].to_numpy(dtype=float)))
-        c = corr_abs(cx, cy)
-        use_slant = (xspan > params.slant_xspan_factor * w_med) and (c >= params.slant_corr_thresh)
-
-        # Multi-candidate clustering: compete raw cy vs height-aware y2
-        # Compute height_above_ground and construct y2 signal
-        height_above_ground = H - cy  # larger cy (lower in image) => smaller height
-        y2 = params.height_corr_beta * height_above_ground + (1.0 - params.height_corr_beta) * cy
-
-        # Candidate 1: raw cy
-        candidates = []
-        layers_raw = _detect_layers(df, cy, median_h, params)
-        score_raw = score_layers(cy, layers_raw, params.spread_mode, params.max_boxes_per_layer)
-        candidates.append(("raw_cy", cy, layers_raw, score_raw))
-
-        # Candidate 2: slant-corrected cy (if applicable)
-        slant_m = None  # Track the slant slope for display
-        if use_slant:
-            m, b = fit_line(cx, cy)
-            slant_m = m  # Store for debug output
-            cy_adj = cy - m * cx
-            layers_adj = _detect_layers(df, cy_adj, median_h, params)
-            score_adj = score_layers(cy_adj, layers_adj, params.spread_mode, params.max_boxes_per_layer)
-            candidates.append(("slant_adj", cy_adj, layers_adj, score_adj))
-
-        # Candidate 3: height-aware y2 (if enabled)
-        if params.enable_height_correction:
-            layers_y2 = _detect_layers(df, y2, median_h, params)
-            score_y2 = score_layers(y2, layers_y2, params.spread_mode, params.max_boxes_per_layer)
-            candidates.append(("height_corrected_y2", y2, layers_y2, score_y2))
-
-        # Pick the candidate with the highest score
-        best_tag, best_signal, chosen_layers, best_score = max(candidates, key=lambda x: x[3]["score"])
+        # Layer clustering on the box centers (cy). eps is chosen from the
+        # cy-gap valley inside detect_layers_cluster -- never from the
+        # (oversized) bounding-box height.
+        cluster = detect_layers_cluster(
+            cy, median_h,
+            eps_factor=params.eps_factor,
+            gap_ratio_thresh=params.gap_ratio_thresh,
+        )
+        chosen_layers = layers_from_labels(cluster["labels"], cy)
         matrix_ids, matrix_types = build_matrix_from_layers(df, chosen_layers)
-        method_used = f"layers::{best_tag}"
-        
-        # Debug info: record all candidates and which won
-        candidate_scores = {tag: score for tag, _, _, score in candidates}
+        method_used = "layers"
         layer_dbg = {
-            "H": H, "median_h": median_h, "xspan": xspan, "median_w": w_med,
-            "corr_abs_cx_cy": c, "slant_used": bool(use_slant),
-            "slant_m": slant_m,  # Store the actual slant slope value
-            "height_correction_enabled": bool(params.enable_height_correction),
-            "height_corr_beta": params.height_corr_beta,
-            "chosen_signal": best_tag,
-            "chosen_score": best_score["score"],
-            "candidate_scores": candidate_scores,
+            "median_h": median_h,
+            "eps": cluster["eps"],
+            "gap_mode": cluster["gap_mode"],
         }
     else:
         method_used = "middle_front_back_columns"
@@ -769,7 +710,6 @@ def analyze_pallet(
             "middle_front_back_debug": mf_dbg,
             "layer_debug": layer_dbg,
             "width_debug": width_info.get("width_debug"),
-            "params": params.__dict__,
         },
     }
 
@@ -1223,7 +1163,6 @@ def build_pallet_side_matrices(
         return {
             "pallet_id": pallet_id_str,
             "root_dir": root_dir,
-            "params": asdict(params),
             "sides_found": sides_found,
             "matrices_by_side": matrices_ordered,
             "matrix_ids_by_side": matrix_ids_ordered,
@@ -1286,7 +1225,6 @@ def build_pallet_side_matrices(
     return {
         "pallet_id": pallet_id_str,
         "root_dir": root_dir,
-        "params": asdict(params),
         "sides_found": sides_found,
         "matrices_by_side": matrices_ordered,
         "matrix_ids_by_side": matrix_ids_ordered,
