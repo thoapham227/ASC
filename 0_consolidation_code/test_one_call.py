@@ -180,7 +180,7 @@ not_work_file_path = Path(os.environ["NOT_WORK_FILE_PATH"])
 # folder = work_file_path
 # REQUIRED = {
 #     "152_0_box_coord",   # Side1 detections
-#     "152_90_box_coord",  #  detections
+#     "152_90_box_coord",  #  side2 detections
 #     "122_0_box_coord",   # Side3 detections
 #     "122_90_box_coord",  # Side4 detections
 #     "245_0_box_coord",   # ceiling detections
@@ -251,10 +251,11 @@ folder = not_work_file_path
 # pallet_id ="1779287767" #got an extra box, id 8 on 122_0
 # pallet_id = "1779283895" #this is real problem, middle front/back to strict ---> SOLVED
 # pallet_id ="1779303588" #MFB SOLVED
-pallet_id = '1779302791' #cone needs to be removed --- Solved
-# pallet_id ='1779288419'
-# pallet_id ='1779288058'
-# pallet_id ='1779288823'
+# pallet_id = '1779302791' #cone, SOLVED
+# ne needs to be removed --- Solved
+#pallet_id ='1779288419' #Still MFB side 2
+# pallet_id ='1779288058' # problems with so many background boxes
+pallet_id ='1779288823' #side 4 of this one is very special. Think about solving it or not later.
 final, info = main(pallet_id, root_dir=str(folder))
-print("got", final)
 print_info_pretty(info)
+print("got", final)
