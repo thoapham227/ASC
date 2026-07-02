@@ -21,9 +21,9 @@ REQUIRED = {
 }
 
 DEFAULT_SOURCE = Path(
-    r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\Batch 2"
+    r"C:\Users\sesa655336\Downloads\OneDrive_2026-05-13\images for kate consolidation\to_move"
 )
-DEFAULT_DEST = Path(r"C:\Users\sesa655336\PycharmProjects\ASC\0_consolidation_code\Images")
+DEFAULT_DEST = Path(r"C:\Users\sesa655336\PycharmProjects\ASC\0_consolidation_code\notwork")
 
 
 @dataclass
