@@ -1,5 +1,4 @@
 #from __future__ import annotations
-import json
 import argparse
 import contextlib
 import io
@@ -95,6 +94,21 @@ def _wls_side_line(side: str, d: Dict[str, Any]) -> str:
     return f"standard {std_side} = testing {side}: {verdict}"
 
 
+def _round_floats(obj: Any, ndigits: int = 3) -> Any:
+    """Recursively round all float values in nested containers."""
+    if isinstance(obj, bool) or obj is None:
+        return obj
+    if isinstance(obj, float):
+        return round(obj, ndigits)
+    if isinstance(obj, dict):
+        return {k: _round_floats(v, ndigits) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_round_floats(v, ndigits) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_round_floats(v, ndigits) for v in obj)
+    return obj
+
+
 def _build_info(result: Dict[str, Any]) -> Dict[str, Any]:
     """Extract structured fields from the pipeline result."""
     summary = result.get("summary") or {}
@@ -115,7 +129,43 @@ def _build_info(result: Dict[str, Any]) -> Dict[str, Any]:
             if side in by_side:
                 wls_lines.append(_wls_side_line(side, by_side[side]))
 
-    return {
+    depth_rows = []
+    for row in step3.get("per_box") or []:
+        row = dict(row)
+        for key in ("avg_depth_raw", "avg_depth", "height_above_ground"):
+            if row.get(key) is not None:
+                row[key] = round(float(row[key]), 3)
+        depth_rows.append(row)
+
+    # Extract layer clustering method info from each side's debug data
+    layer_cluster_info = {}
+    debug_by_side = fs.get("debug_by_side") or {}
+    for side, debug_data in debug_by_side.items():
+        method = debug_data.get("method_used", "unknown")
+        layer_debug = (debug_data.get("debug") or {}).get("layer_debug") or {}
+        
+        # Extract correction value for slant or other relevant info
+        info_str = method
+        if "slant_adj" in method:
+            # For slant, show the slope (m value) and score
+            slant_m = layer_debug.get("slant_m")
+            candidate_scores = layer_debug.get("candidate_scores", {})
+            if "slant_adj" in candidate_scores:
+                slant_score = candidate_scores["slant_adj"]
+                score_val = slant_score.get('score', '?')
+                if slant_m is not None:
+                    info_str = f"{method} (m={slant_m:.6f}, score={score_val:.4f})"
+                else:
+                    info_str = f"{method} (score={score_val:.4f})"
+        elif "height_corrected" in method:
+            candidate_scores = layer_debug.get("candidate_scores", {})
+            if "height_corrected_y2" in candidate_scores:
+                score = candidate_scores["height_corrected_y2"]
+                info_str = f"{method} (score={score.get('score', '?'):.4f}, beta={layer_debug.get('height_corr_beta', '?')})"
+        
+        layer_cluster_info[side] = info_str
+    
+    info = {
         "pallet_id": summary.get("pallet_id"),
         "final": step4.get("total_box_count"),
         "violate": step4.get("violate"),
@@ -130,17 +180,19 @@ def _build_info(result: Dict[str, Any]) -> Dict[str, Any]:
         "mapping": summary.get("mapping"),
         "standard_max_layers": standard_max_layers,
         "wls_lines": wls_lines,
-        "depth_rows": step3.get("per_box") or [],
+        "layer_cluster_info": layer_cluster_info,
+        "depth_rows": depth_rows,
         "depth_violate": step3.get("violate"),
         "depth_reason": step3.get("reason"),
         "k_expected": step3.get("k_expected"),
         "k_actual": step3.get("k_actual"),
-        "h_box_estimate": step3.get("h_box_estimate"),
+        "h_box_estimate": round(float(step3["h_box_estimate"]), 3) if step3.get("h_box_estimate") is not None else None,
         "counts_by_group": step3.get("counts_by_group"),
         "inset_frac": step3.get("inset_frac"),
         # Full pipeline result for anything not covered above.
         "raw_result": result,
     }
+    return _round_floats(info, ndigits=3)
 
 
 
@@ -197,62 +249,32 @@ def main(
     return info["final"], info
 
 
-# ---------- CLI: each print below is individually commentable ----------
-
-
 def msg_handler(msg, module):
-# ---------- entry point (callable as function OR CLI) ----------
-
-
-    """Run the pipeline on one pallet and return ``(final_count, info)``.
-
-    Call as a normal function:
-        final, info = main("1778163527")
-        final, info = main("1778163527", root_dir=r"C:\\path\\to\\Batch 2")
-
-    Or as a CLI (argv parsed when pallet_id is not given):
-        python box_count_consolidation_call.py <pallet_id> [<root_dir>]
-
-    The pipeline's own verbose stdout is suppressed -- the caller is in
-    charge of which fields from ``info`` (if any) to print.
-    """
-    pallet_id = msg["pallet_id"]
-    root_dir = msg["root_dir"]
-    if pallet_id is None:
-        if argv is None:
-            argv = sys.argv[1:]
-        ap = argparse.ArgumentParser(
-            description="Run the full pallet pipeline on a single "
-                        "pallet_id and return (final_count, info)."
-        )
-        ap.add_argument("pallet_id", help="Pallet id to process.")
-        ap.add_argument(
-            "root_dir", nargs="?", default=None,
-            help="Detection + depth folder. Falls back to "
-                 "PALLET_DATA_ROOT from env.",
-        )
-        args = ap.parse_args(argv)
-        pallet_id = args.pallet_id
-        root_dir = root_dir or args.root_dir
-
+    """Crosser message handler: run one pallet and forward results."""
+    pallet_id = msg.get("PalletId") or msg.get("pallet_id")
+    root_dir = msg.get("RootDir") or msg.get("root_dir") or os.environ.get("CROSSER_PALLET_ROOT", "")
+    if not pallet_id:
+        msg["Error"] = "PalletId missing from message"
+        msg["Final"] = -999
+        module.next(msg)
+        return
     if not root_dir:
         _load_dotenv_simple()
         root_dir = os.environ.get("PALLET_DATA_ROOT", "").strip()
     if not root_dir:
-        raise ValueError(
-            "root_dir not provided and PALLET_DATA_ROOT not set in env"
-        )
+        msg["Error"] = "RootDir not in message and PALLET_DATA_ROOT not set"
+        msg["Final"] = -999
+        module.next(msg)
+        return
 
-    # Silence the pipeline's verbose stdout; caller prints from `info`.
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        result = run_pipeline(pallet_id=str(pallet_id), root_dir=root_dir)
-
-    info = _build_info(result)
-    msg["final"] =  info["final"]
-    msg["info"] = info
-    csv_path = root_dir + "count_log.csv"
-    append_to_csv(csv_path, pallet_id, info["final"])
-
-# ---------- CLI: each print below is individually commentable ----------
+    final, info = main(str(pallet_id), root_dir=str(root_dir))
+    msg["Final"] = final
+    msg["Violate"] = bool(info.get("violate"))
+    if info.get("violate"):
+        msg["Reason"] = info.get("reason")
+    msg["BoxCountPerLayer"] = info.get("bcpl")
+    msg["GridBased"] = info.get("gridbased")
+    msg["MatchedType"] = info.get("matched_type")
+    msg["Info"] = info
+    append_to_csv(os.path.join(root_dir, "count_log.csv"), pallet_id, final)
     module.next(msg)

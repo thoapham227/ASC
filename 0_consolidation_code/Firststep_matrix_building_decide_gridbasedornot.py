@@ -620,6 +620,10 @@ class Params:
     # physical for two distinct columns.
     middle_front_back_cluster_gap_min_frac: float = 0.5
 
+    # height-aware coordinate candidate (corrects perspective/height bias)
+    enable_height_correction: bool = True
+    height_corr_beta: float = 0.40
+
 
 # --------------------------------------------------------------------
 # Per-side analysis
@@ -706,29 +710,50 @@ def analyze_pallet(
         c = corr_abs(cx, cy)
         use_slant = (xspan > params.slant_xspan_factor * w_med) and (c >= params.slant_corr_thresh)
 
-        # Pick best signal: raw cy or slant-corrected cy
+        # Multi-candidate clustering: compete raw cy vs height-aware y2
+        # Compute height_above_ground and construct y2 signal
+        height_above_ground = H - cy  # larger cy (lower in image) => smaller height
+        y2 = params.height_corr_beta * height_above_ground + (1.0 - params.height_corr_beta) * cy
+
+        # Candidate 1: raw cy
+        candidates = []
         layers_raw = _detect_layers(df, cy, median_h, params)
         score_raw = score_layers(cy, layers_raw, params.spread_mode, params.max_boxes_per_layer)
+        candidates.append(("raw_cy", cy, layers_raw, score_raw))
 
+        # Candidate 2: slant-corrected cy (if applicable)
+        slant_m = None  # Track the slant slope for display
         if use_slant:
             m, b = fit_line(cx, cy)
+            slant_m = m  # Store for debug output
             cy_adj = cy - m * cx
             layers_adj = _detect_layers(df, cy_adj, median_h, params)
             score_adj = score_layers(cy_adj, layers_adj, params.spread_mode, params.max_boxes_per_layer)
-            if score_adj["score"] > score_raw["score"]:
-                chosen_layers = layers_adj
-                chosen_tag = "slant_adj"
-            else:
-                chosen_layers = layers_raw
-                chosen_tag = "raw_cy"
-        else:
-            chosen_layers = layers_raw
-            chosen_tag = "raw_cy"
+            candidates.append(("slant_adj", cy_adj, layers_adj, score_adj))
 
+        # Candidate 3: height-aware y2 (if enabled)
+        if params.enable_height_correction:
+            layers_y2 = _detect_layers(df, y2, median_h, params)
+            score_y2 = score_layers(y2, layers_y2, params.spread_mode, params.max_boxes_per_layer)
+            candidates.append(("height_corrected_y2", y2, layers_y2, score_y2))
+
+        # Pick the candidate with the highest score
+        best_tag, best_signal, chosen_layers, best_score = max(candidates, key=lambda x: x[3]["score"])
         matrix_ids, matrix_types = build_matrix_from_layers(df, chosen_layers)
-        method_used = f"layers::{chosen_tag}"
-        layer_dbg = {"H": H, "median_h": median_h, "xspan": xspan, "median_w": w_med,
-                     "corr_abs_cx_cy": c, "slant_used": bool(use_slant)}
+        method_used = f"layers::{best_tag}"
+        
+        # Debug info: record all candidates and which won
+        candidate_scores = {tag: score for tag, _, _, score in candidates}
+        layer_dbg = {
+            "H": H, "median_h": median_h, "xspan": xspan, "median_w": w_med,
+            "corr_abs_cx_cy": c, "slant_used": bool(use_slant),
+            "slant_m": slant_m,  # Store the actual slant slope value
+            "height_correction_enabled": bool(params.enable_height_correction),
+            "height_corr_beta": params.height_corr_beta,
+            "chosen_signal": best_tag,
+            "chosen_score": best_score["score"],
+            "candidate_scores": candidate_scores,
+        }
     else:
         method_used = "middle_front_back_columns"
         layer_dbg = {}

@@ -113,7 +113,7 @@ CURRENT_ORDER: Tuple[str, ...] = ("Side1", "Side2", "Side3", "Side4")
 STANDARD_ORDER: Tuple[str, ...] = ("Front", "Left", "Back", "Right")
 ALLOWED_TOKENS = frozenset({"w", "l", "s"})
 
-DEFAULT_STANDARD_PATH = "Standard_matrix_260217_v2.txt"
+DEFAULT_STANDARD_PATH = "../Standard_matrix_260217_v2.txt"
 TOP_LAYERS_EXCLUDED = 2
 
 # Tunables for test 3 (wls per-side check). The unmatched-rows budget

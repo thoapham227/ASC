@@ -63,22 +63,38 @@ from Firststep_matrix_building_decide_gridbasedornot import kmeans_1d_k
 # ---------- env loading ----------
 
 def _load_dotenv_simple() -> None:
-    """Load .env into os.environ if not already loaded."""
+    """Load env vars into os.environ if not already loaded.
+
+    Search order supports both the standard .env and this repo's
+    checked-in daniel.env so local runs work without extra shell setup.
+    """
+    candidates = [
+        Path.cwd() / ".env",
+        Path.cwd() / "daniel.env",
+        Path(__file__).resolve().parent.parent / ".env",
+        Path(__file__).resolve().parent.parent / "daniel.env",
+    ]
+
     try:
         from dotenv import load_dotenv
-        load_dotenv()
-        return
+
+        for p in candidates:
+            if p.is_file():
+                load_dotenv(dotenv_path=p, override=False)
+                return
     except Exception:
         pass
-    p = Path.cwd() / ".env"
-    if not p.is_file():
-        return
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+
+    for p in candidates:
+        if not p.is_file():
             continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        return
 
 
 # ---------- defaults / constants ----------
